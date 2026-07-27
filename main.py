@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 from typing import Optional
 from dotenv import load_dotenv
@@ -37,10 +38,7 @@ def send_whatsapp_message(payload: dict):
     return response.json()
 
 def build_quick_reply(to_phone: str, body_text: str, buttons: list) -> dict:
-    """
-    Creates Quick Reply Buttons (Max 3 buttons allowed by WhatsApp)
-    buttons format: [("BTN_ID_1", "Title 1"), ("BTN_ID_2", "Title 2")]
-    """
+    """Creates Quick Reply Buttons (Max 3 buttons allowed by WhatsApp)"""
     button_objects = [
         {
             "type": "reply",
@@ -109,8 +107,9 @@ async def handle_webhook(request: Request):
         from_phone = message["from"]
         
         selected_id = None
+        user_text = None
         
-        # Extract ID when user taps a Quick Reply Button or selects a List Item
+        # 1. Handle Interactive Clicks (Buttons & Lists)
         if message["type"] == "interactive":
             interactive = message["interactive"]
             if interactive["type"] == "button_reply":
@@ -118,12 +117,16 @@ async def handle_webhook(request: Request):
             elif interactive["type"] == "list_reply":
                 selected_id = interactive["list_reply"]["id"]
                 
+        # 2. Handle Text Input (e.g. typing driver phone number)
+        elif message["type"] == "text":
+            user_text = message["text"]["body"].strip()
+                
         # Initialize session state if first time interaction
         if from_phone not in user_sessions:
             user_sessions[from_phone] = {"vehicle": "MH12AB1234"}
 
-        # Route flowchart according to selected option ID
-        route_flowchart(from_phone, selected_id)
+        # Route flowchart
+        route_flowchart(from_phone, selected_id, user_text)
 
     except Exception as e:
         print(f"[Webhook Error]: {e}")
@@ -134,8 +137,42 @@ async def handle_webhook(request: Request):
 # 3. HINGLISH FLOWCHART ROUTER ENGINE
 # =================================================================
 
-def route_flowchart(phone: str, action_id: Optional[str]):
+def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Optional[str] = None):
     session = user_sessions[phone]
+
+    # --- HANDLE TEXT INPUT FOR DRIVER PHONE NUMBER ---
+    if session.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
+        # Extract digits from typed input
+        digits = re.sub(r"\D", "", user_text)
+        if len(digits) >= 10:
+            session["driver_phone"] = digits[-10:]  # Store 10-digit number
+            session["step"] = None  # Clear text lock
+
+            # Show Summary and Final Confirmation
+            summary = (
+                f"📋 *Service Ticket Details Confirm Karein:*\n\n"
+                f"• *Vehicle:* {session.get('vehicle', 'MH12AB1234')}\n"
+                f"• *Location:* {session.get('selected_city')}\n"
+                f"• *Date:* {session.get('selected_date')}\n"
+                f"• *Slot:* {session.get('selected_slot')}\n"
+                f"• *Driver Contact:* {session.get('driver_phone')}"
+            )
+
+            payload = build_quick_reply(
+                to_phone=phone,
+                body_text=summary,
+                buttons=[("TICKET_CONFIRM", "Confirm Ticket ✅"), ("MENU_MAIN", "Cancel Karein ❌")]
+            )
+            send_whatsapp_message(payload)
+            return
+        else:
+            # Invalid phone number entered
+            send_whatsapp_message({
+                "messaging_product": "whatsapp",
+                "to": phone,
+                "text": {"body": "❌ Kripya 10 digits ka sahi mobile number type karein (e.g. 9876543210):"}
+            })
+            return
 
     # INITIAL ENTRYPOINT or BACK TO MAIN MENU
     if not action_id or action_id == "MENU_MAIN":
@@ -174,14 +211,9 @@ def route_flowchart(phone: str, action_id: Optional[str]):
         send_whatsapp_message(payload)
 
     # -------------------------------------------------------------
-    # NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked)
-    # -------------------------------------------------------------
-
-    # -------------------------------------------------------------
     # DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked)
     # -------------------------------------------------------------
 
-    # STEP 1: Direct Prompt for Expected Return/Resume Date
     elif action_id in ["STATUS_WORKSHOP", "STATUS_BATTERY", "STATUS_ACCIDENT", "STATUS_PARKED"]:
         status_map = {
             "STATUS_WORKSHOP": "Workshop",
@@ -205,7 +237,6 @@ def route_flowchart(phone: str, action_id: Optional[str]):
         )
         send_whatsapp_message(payload)
 
-    # STEP 2: Terminal Record & Recheck Schedule
     elif action_id.startswith("EXP_"):
         expected_date = action_id.replace("EXP_", "").title()
         status_name = session.get("current_status", "Updated")
@@ -249,7 +280,6 @@ def route_flowchart(phone: str, action_id: Optional[str]):
         del user_sessions[phone]
 
     elif action_id == "AVAIL_YES":
-        # Create list options for approved cities (Meta List limit: max 10 rows per section)
         city_rows = [{"id": f"CITY_{idx}", "title": city} for idx, city in enumerate(APPROVED_CITIES)]
         
         payload = build_list_menu(
@@ -281,23 +311,16 @@ def route_flowchart(phone: str, action_id: Optional[str]):
         )
         send_whatsapp_message(payload)
 
+    # NEW: Ask for Driver's Mobile Number after selecting Time Slot
     elif action_id.startswith("SLOT_"):
         session["selected_slot"] = action_id.replace("SLOT_", "").title()
+        session["step"] = "AWAITING_DRIVER_PHONE"  # Set step state to wait for text response
 
-        summary = (
-            f"📋 *Service Ticket Details Confirm Karein:*\n\n"
-            f"• *Vehicle:* MH12AB1234\n"
-            f"• *Location:* {session.get('selected_city')}\n"
-            f"• *Date:* {session.get('selected_date')}\n"
-            f"• *Slot:* {session.get('selected_slot')}"
+        ask_driver_msg = (
+            "📱 *Driver / Contact Person Phone Number*\n\n"
+            "Technician visit ke time kis number par call karna hai? Kripya driver ka 10-digit mobile number message me type karke bhejein:"
         )
-
-        payload = build_quick_reply(
-            to_phone=phone,
-            body_text=summary,
-            buttons=[("TICKET_CONFIRM", "Confirm Ticket ✅"), ("MENU_MAIN", "Cancel Karein ❌")]
-        )
-        send_whatsapp_message(payload)
+        send_whatsapp_message({"messaging_product": "whatsapp", "to": phone, "text": {"body": ask_driver_msg}})
 
     elif action_id == "TICKET_CONFIRM":
         ticket_msg = (
@@ -305,8 +328,9 @@ def route_flowchart(phone: str, action_id: Optional[str]):
             f"• *Ticket ID:* #GPS-89421\n"
             f"• *Vehicle:* MH12AB1234\n"
             f"• *City:* {session.get('selected_city')}\n"
-            f"• *Slot:* {session.get('selected_slot')}\n\n"
-            f"Humara technician aane se pehle aapko call kar lega."
+            f"• *Slot:* {session.get('selected_slot')}\n"
+            f"• *Driver Phone:* {session.get('driver_phone', 'N/A')}\n\n"
+            f"Humara technician aane se pehle driver ko issi number par call kar lega."
         )
         send_whatsapp_message({"messaging_product": "whatsapp", "to": phone, "text": {"body": ticket_msg}})
         del user_sessions[phone]
