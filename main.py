@@ -106,11 +106,11 @@ def show_main_status_menu(to_phone: str, vehicle_no: str):
             "title": "Vehicle Operating Status",
             "rows": [
                 {"id": "STATUS_RUNNING", "title": "🚛 Vehicle Running"},
-                {"id": "STATUS_STANDING", "title": "🅿️ Standing (2 Days)"},
                 {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
                 {"id": "STATUS_BATTERY", "title": "🔋 Battery Removed"},
                 {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
-                {"id": "STATUS_PARKED", "title": "🚫 Long Time Parked"}
+                # {"id": "STATUS_PARKED", "title": "🚫 Long Time Parked"}
+                # {"id": "STATUS_STANDING", "title": "🅿️ Standing (2 Days)"},
             ]
         }]
     )
@@ -123,13 +123,11 @@ def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
 
     available_slots = []
     for slot in ALL_TIME_SLOTS:
-        # Filter out past slots if booking is for Today
         if is_today and slot["start_hour"] <= current_hour:
             continue
         available_slots.append({"id": slot["id"], "title": slot["title"]})
 
     if not available_slots:
-        # Fallback if no slots remain for today
         payload = build_quick_reply(
             to_phone=to_phone,
             body_text="⚠️ Aaj ke liye sabhi time slots full ho chuke hain. Kripya Kal ka slot chunein:",
@@ -146,6 +144,23 @@ def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
     )
     send_whatsapp_message(payload)
 
+def extract_or_default_vehicle(text: str) -> str:
+    """Extracts 10-digit plate number, or converts 4-digit input (e.g. 9999 -> DL01XY9999)"""
+    clean_str = text.upper().replace(" ", "")
+    
+    # 1. Search full vehicle registration number
+    found = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_str)
+    if found:
+        return found[0]
+
+    # 2. Search exact 4 digit input from driver
+    four_digits = re.findall(r"\b\d{4}\b", clean_str)
+    if four_digits:
+        return f"DL01XY{four_digits[0]}"
+
+    # Fallback default vehicle
+    return "DL01XY9999"
+
 def parse_prefilled_ticket(text: str) -> Optional[dict]:
     """Scrapes structured ticket data pasted directly in a WhatsApp text message."""
     clean_str = text.replace("*", "").strip()
@@ -156,8 +171,10 @@ def parse_prefilled_ticket(text: str) -> Optional[dict]:
     phone_match = re.search(r"(?:Driver\s*Phone|Phone|Mobile|Driver)\s*:\s*(\d{10})", clean_str, re.IGNORECASE)
 
     if vehicle_match and city_match:
+        raw_v = vehicle_match.group(1).strip()
+        final_v = extract_or_default_vehicle(raw_v)
         return {
-            "vehicle": vehicle_match.group(1).strip().upper(),
+            "vehicle": final_v,
             "city": city_match.group(1).strip(),
             "slot": slot_match.group(1).strip().title() if slot_match else "09:00 AM - 10:00 AM",
             "driver_phone": phone_match.group(1).strip() if phone_match else "N/A",
@@ -291,23 +308,8 @@ def route_flowchart(
     if user_text and not action_id and not session.get("step"):
         clean_text = user_text.upper().replace(" ", "")
 
-        # Extract all vehicle numbers anywhere in text
+        # Check for Multi-vehicle / Bulk replies first
         found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
-
-        # Explicit "START" trigger
-        if clean_text == "START":
-            session["vehicle"] = session.get("vehicle", "DL01XY9999")
-            show_main_status_menu(phone, session["vehicle"])
-            return
-
-        # Single vehicle detected -> Show consolidated status list
-        if len(found_vehicles) == 1:
-            extracted_v = found_vehicles[0]
-            session["vehicle"] = extracted_v
-            show_main_status_menu(phone, extracted_v)
-            return
-
-        # Multi-vehicle / Bulk replies -> Process via Bedrock/OpenAI LLM parser
         if len(found_vehicles) > 1 or len(re.findall(r"[A-Z]{2}\d{2}", clean_text)) > 1:
             summary_reply = process_bulk_whatsapp_reply(user_text)
             send_whatsapp_message({
@@ -317,38 +319,13 @@ def route_flowchart(
             })
             return
 
-        # Plain inbound greeting ("Hi", "Hello", "Help"): Prompt for Vehicle Number
-        session["step"] = "AWAITING_INBOUND_VEHICLE"
-        ask_vehicle_msg = (
-            "🙏 *GPS Support Desk Me Aapka Swagat Hai!*\n\n"
-            "Kripya apni gaadi ka number message me type karke bhejein (e.g. *DL01XY9999*):"
-        )
-        send_whatsapp_message({
-            "messaging_product": "whatsapp",
-            "to": phone,
-            "text": {"body": ask_vehicle_msg},
-        })
+        # Direct vehicle extraction (or 4-digit conversion)
+        extracted_v = extract_or_default_vehicle(user_text)
+        session["vehicle"] = extracted_v
+        show_main_status_menu(phone, extracted_v)
         return
 
-    # --- 4. CAPTURE VEHICLE NUMBER IF PREVIOUSLY PROMPTED ---
-    if session.get("step") == "AWAITING_INBOUND_VEHICLE" and user_text:
-        clean_text = user_text.upper().replace(" ", "")
-        found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
-
-        if found_vehicles or len(clean_text) >= 8:
-            session["vehicle"] = found_vehicles[0] if found_vehicles else clean_text
-            session["step"] = None  # Clear lock
-            show_main_status_menu(phone, session["vehicle"])
-            return
-        else:
-            send_whatsapp_message({
-                "messaging_product": "whatsapp",
-                "to": phone,
-                "text": {"body": "❌ Kripya sahi vehicle number type karein (e.g. *DL01XY9999*):"},
-            })
-            return
-
-    # --- 5. CAPTURE DRIVER PHONE NUMBER FOR SINGLE-VEHICLE TICKET ---
+    # --- 4. CAPTURE DRIVER PHONE NUMBER FOR SINGLE-VEHICLE TICKET ---
     if session.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
         digits = re.sub(r"\D", "", user_text)
         if len(digits) >= 10:
@@ -383,13 +360,13 @@ def route_flowchart(
             })
             return
 
-    # --- 6. MAIN MENU RE-ENTRY ---
+    # --- 5. MAIN MENU RE-ENTRY ---
     if action_id == "MENU_MAIN":
         current_v = session.get("vehicle", "DL01XY9999")
         show_main_status_menu(phone, current_v)
         return
 
-    # --- 7. DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked) ---
+    # --- 6. DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked) ---
     elif action_id in ["STATUS_WORKSHOP", "STATUS_BATTERY", "STATUS_ACCIDENT", "STATUS_PARKED"]:
         status_map = {
             "STATUS_WORKSHOP": "Workshop",
@@ -436,7 +413,7 @@ def route_flowchart(
         })
         del user_sessions[phone]
 
-    # --- 8. SERVICE TICKET FLOWS (Vehicle Running & Standing) ---
+    # --- 7. SERVICE TICKET FLOWS (Vehicle Running & Standing) ---
     elif action_id in ["STATUS_RUNNING", "STATUS_STANDING"]:
         current_v = session.get("vehicle", "DL01XY9999")
         payload = build_quick_reply(
@@ -470,7 +447,6 @@ def route_flowchart(
         del user_sessions[phone]
 
     elif action_id == "HOLD_2DAYS":
-        # Direct booking for 2 days later
         two_days_date = (datetime.now() + timedelta(days=2)).strftime("%d %b %Y")
         session["selected_date"] = f"{two_days_date} (2 Din Baad)"
         
@@ -522,7 +498,6 @@ def route_flowchart(
         city_index = int(action_id.split("_")[1])
         session["selected_city"] = APPROVED_CITIES[city_index]
 
-        # Skip date selection if date was pre-selected from 2 Din Baad / Kal
         if session.get("selected_date"):
             send_dynamic_time_slots(phone, session["selected_date"])
         else:
