@@ -25,6 +25,9 @@ APPROVED_CITIES = [
     "Sonipat", "Pune", "Bhopal", "Indore", "Hyderabad", "Bangalore", "Ambala"
 ]
 
+# Indian Vehicle Number Regex Pattern (e.g. DL01XY9999, MH12AB1234, HR26DQ5555)
+VEHICLE_REGEX = r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$"
+
 # =================================================================
 # 1. HELPER FUNCTIONS FOR INTERACTIVE PAYLOADS & SENDING MESSAGES
 # =================================================================
@@ -78,11 +81,28 @@ def build_list_menu(to_phone: str, body_text: str, button_text: str, sections: l
         }
     }
 
+def show_main_status_menu(to_phone: str, vehicle_no: str):
+    """Displays standard initial status options for a given vehicle number"""
+    payload = build_list_menu(
+        to_phone=to_phone,
+        body_text=f"⚠️ *GPS Signal Warning*\n\nGaadi *{vehicle_no}* se GPS data nahi mil raha hai.\nKripya gaadi ka current status confirm karein:",
+        button_text="Select Status",
+        sections=[{
+            "title": "Vehicle Status Options",
+            "rows": [
+                {"id": "STATUS_RUNNING", "title": "🚛 Vehicle Running"},
+                {"id": "STATUS_STANDING", "title": "🅿️ Standing (2 Days)"},
+                {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
+                {"id": "STATUS_MORE", "title": "➜ More Options"}
+            ]
+        }]
+    )
+    send_whatsapp_message(payload)
+
 # =================================================================
 # 2. META WEBHOOK ENDPOINTS
 # =================================================================
 
-# Accept both /webhook and /webhook/ to prevent 307 redirects
 @app.get("/webhook")
 @app.get("/webhook/")
 async def verify_webhook(
@@ -123,7 +143,7 @@ async def handle_webhook(request: Request):
             user_text = message["text"]["body"].strip()
                 
         if from_phone not in user_sessions:
-            user_sessions[from_phone] = {"vehicle": "MH12AB1234"}
+            user_sessions[from_phone] = {}
 
         route_flowchart(from_phone, selected_id, user_text)
 
@@ -133,13 +153,17 @@ async def handle_webhook(request: Request):
     return {"status": "ok"}
 
 # =================================================================
-# 3. HINGLISH FLOWCHART ROUTER ENGINE
+# 3. ROUTER ENGINE
 # =================================================================
 
-def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Optional[str] = None):
+def route_flowchart(
+    phone: str,
+    action_id: Optional[str] = None,
+    user_text: Optional[str] = None,
+):
     session = user_sessions[phone]
 
-    # --- 1. BULK ALERT START TRIGGER ---
+    # --- 1. BULK ALERT START TRIGGER (TEST COMMAND) ---
     if user_text and user_text.upper() == "BULK_START":
         bulk_alert_msg = (
             "⚠️ *GPS Signal Warning*\n\n"
@@ -160,20 +184,89 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
         send_whatsapp_message({
             "messaging_product": "whatsapp",
             "to": phone,
-            "text": {"body": bulk_alert_msg}
+            "text": {"body": bulk_alert_msg},
         })
         return
 
-    # --- 2. HANDLE DRIVER PHONE NUMBER INPUT FOR SINGLE-VEHICLE TICKET ---
+    # --- 2. HANDLE INBOUND TEXT (GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
+    if user_text and not action_id and not session.get("step"):
+        clean_text = user_text.upper().replace(" ", "")
+
+        # Extract all vehicle numbers found anywhere in the message
+        found_vehicles = re.findall(
+            r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text
+        )
+
+        # 🌟 FIX: If exactly 1 vehicle plate is detected in the message (even on multiple lines),
+        # ALWAYS route to Single Vehicle Interactive Flow
+        if len(found_vehicles) == 1:
+          extracted_v = found_vehicles[0]
+          session["vehicle"] = extracted_v
+          show_main_status_menu(phone, extracted_v)
+          return
+
+        # Check for Multi-vehicle / Bulk replies (Only if 2 or more vehicles are mentioned)
+        if (
+            len(found_vehicles) > 1
+            or len(re.findall(r"[A-Z]{2}\d{2}", clean_text)) > 1
+        ):
+          summary_reply = process_bulk_whatsapp_reply(user_text)
+          send_whatsapp_message({
+              "messaging_product": "whatsapp",
+              "to": phone,
+              "text": {"body": summary_reply},
+          })
+          return
+
+        # If "START" command sent without a plate number
+        if clean_text == "START":
+          session["vehicle"] = session.get("vehicle", "DL01XY9999")
+          show_main_status_menu(phone, session["vehicle"])
+          return
+
+        # General inbound text ("Hi", "Hello", "Help", or no vehicle mentioned): Ask for Vehicle Number
+        session["step"] = "AWAITING_INBOUND_VEHICLE"
+        ask_vehicle_msg = (
+            "🙏 *GPS Support Desk Me Aapka Swagat Hai!*\n\n"
+            "Kripya apni gaadi ka number message me type karke bhejein (e.g."
+            " *DL01XY9999*):"
+        )
+        send_whatsapp_message({
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "text": {"body": ask_vehicle_msg},
+        })
+        return
+
+    # --- 3. CAPTURE VEHICLE NUMBER IF PREVIOUSLY PROMPTED ---
+    if session.get("step") == "AWAITING_INBOUND_VEHICLE" and user_text:
+        clean_text = user_text.upper().replace(" ", "")
+        found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
+
+        if found_vehicles or len(clean_text) >= 8:
+            session["vehicle"] = found_vehicles[0] if found_vehicles else clean_text
+            session["step"] = None  # Clear lock
+            show_main_status_menu(phone, session["vehicle"])
+            return
+        else:
+            send_whatsapp_message({
+                "messaging_product": "whatsapp",
+                "to": phone,
+                "text": {"body": "❌ Kripya sahi vehicle number type karein (e.g. *DL01XY9999*):"},
+            })
+            return
+
+    # --- 4. CAPTURE DRIVER PHONE NUMBER FOR SINGLE-VEHICLE TICKET ---
     if session.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
         digits = re.sub(r"\D", "", user_text)
         if len(digits) >= 10:
-            session["driver_phone"] = digits[-10:]  # Store 10-digit number
-            session["step"] = None  # Clear step lock
+            session["driver_phone"] = digits[-10:]
+            session["step"] = None
 
+            current_v = session.get("vehicle", "DL01XY9999")
             summary = (
                 f"📋 *Service Ticket Details Confirm Karein:*\n\n"
-                f"• *Vehicle:* {session.get('vehicle', 'MH12AB1234')}\n"
+                f"• *Vehicle:* {current_v}\n"
                 f"• *Location:* {session.get('selected_city')}\n"
                 f"• *Date:* {session.get('selected_date')}\n"
                 f"• *Slot:* {session.get('selected_slot')}\n"
@@ -183,7 +276,10 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
             payload = build_quick_reply(
                 to_phone=phone,
                 body_text=summary,
-                buttons=[("TICKET_CONFIRM", "Confirm Ticket ✅"), ("MENU_MAIN", "Cancel Karein ❌")]
+                buttons=[
+                    ("TICKET_CONFIRM", "Confirm Ticket ✅"),
+                    ("MENU_MAIN", "Cancel Karein ❌"),
+                ],
             )
             send_whatsapp_message(payload)
             return
@@ -191,64 +287,42 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
             send_whatsapp_message({
                 "messaging_product": "whatsapp",
                 "to": phone,
-                "text": {"body": "❌ Kripya 10 digits ka sahi mobile number type karein (e.g. 9876543210):"}
+                "text": {"body": "❌ Kripya 10 digits ka sahi mobile number type karein (e.g. 9876543210):"},
             })
             return
 
-    # --- 3. HANDLE FREE-FORM BULK TEXT MESSAGES (UNSTRUCTURED MULTI-VEHICLE REPLIES) ---
-    if user_text and not action_id and user_text.upper() != "START" and session.get("step") != "AWAITING_DRIVER_PHONE":
-        # Process multi-vehicle reply via LLM structured extraction in bulk_processor.py
-        summary_reply = process_bulk_whatsapp_reply(user_text)
-        send_whatsapp_message({
-            "messaging_product": "whatsapp",
-            "to": phone,
-            "text": {"body": summary_reply}
-        })
+    # --- 5. MAIN MENU RE-ENTRY ---
+    if action_id == "MENU_MAIN":
+        current_v = session.get("vehicle", "DL01XY9999")
+        show_main_status_menu(phone, current_v)
         return
 
-    # --- 4. INITIAL SINGLE-VEHICLE MAIN MENU ---
-    if not action_id or action_id == "MENU_MAIN" or (user_text and user_text.upper() == "START"):
-        payload = build_list_menu(
-            to_phone=phone,
-            body_text="⚠️ *GPS Signal Warning*\n\nGaadi *MH12AB1234* se GPS data nahi mil raha hai.\nKripya gaadi ka current status confirm karein:",
-            button_text="Select Status",
-            sections=[{
-                "title": "Vehicle Status Options",
-                "rows": [
-                    {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
-                    {"id": "STATUS_BATTERY", "title": "🔋 Battery Removed"},
-                    {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
-                    {"id": "STATUS_MORE", "title": "➜ More Options"}
-                ]
-            }]
-        )
-        send_whatsapp_message(payload)
-
-    # BRANCH: MORE OPTIONS
+    # --- 6. EXTENDED STATUS OPTIONS MENU ---
     elif action_id == "STATUS_MORE":
+        current_v = session.get("vehicle", "DL01XY9999")
         payload = build_list_menu(
             to_phone=phone,
-            body_text="Kripya *MH12AB1234* ka sahi operating status chunein:",
+            body_text=f"Kripya *{current_v}* ka sahi operating status chunein:",
             button_text="Choose Option",
             sections=[{
                 "title": "Extended Status Options",
                 "rows": [
-                    {"id": "STATUS_RUNNING", "title": "🚛 Vehicle Running"},
-                    {"id": "STATUS_STANDING", "title": "🅿️ Standing (2 Days)"},
+                    {"id": "STATUS_BATTERY", "title": "🔋 Battery Removed"},
+                    {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
                     {"id": "STATUS_PARKED", "title": "🚫 Long Time Parked"},
-                    {"id": "MENU_MAIN", "title": "⬅️ Back Main Menu"}
-                ]
-            }]
+                    {"id": "MENU_MAIN", "title": "⬅️ Back Main Menu"},
+                ],
+            }],
         )
         send_whatsapp_message(payload)
 
-    # --- 5. DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked) ---
+    # --- 7. DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked) ---
     elif action_id in ["STATUS_WORKSHOP", "STATUS_BATTERY", "STATUS_ACCIDENT", "STATUS_PARKED"]:
         status_map = {
             "STATUS_WORKSHOP": "Workshop",
             "STATUS_BATTERY": "Battery Removed",
             "STATUS_ACCIDENT": "Accident",
-            "STATUS_PARKED": "Long Time Parked"
+            "STATUS_PARKED": "Long Time Parked",
         }
         session["current_status"] = status_map[action_id]
 
@@ -256,36 +330,49 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
             "Workshop": "Gaadi workshop se kab tak wapas aayegi / GPS kab tak start hone ki ummeed hai?",
             "Battery Removed": "Battery wapas lagne ke baad GPS kab tak start hone ki ummeed hai?",
             "Accident": "Repairing poori hone ke baad GPS kab tak start hone ki ummeed hai?",
-            "Long Time Parked": "Gaadi ka movement / GPS kab tak start hone ki ummeed hai?"
+            "Long Time Parked": "Gaadi ka movement / GPS kab tak start hone ki ummeed hai?",
         }[session["current_status"]]
 
         payload = build_quick_reply(
             phone,
             prompt_text,
-            [("EXP_TOMORROW", "Kal / Tomorrow"), ("EXP_2DAYS", "2 Din Baad"), ("EXP_1WEEK", "1 Hafte Me")]
+            [
+                ("EXP_TOMORROW", "Kal / Tomorrow"),
+                ("EXP_2DAYS", "2 Din Baad"),
+                ("EXP_1WEEK", "1 Hafte Me"),
+            ],
         )
         send_whatsapp_message(payload)
 
     elif action_id.startswith("EXP_"):
         expected_date = action_id.replace("EXP_", "").title()
         status_name = session.get("current_status", "Updated")
+        current_v = session.get("vehicle", "DL01XY9999")
 
         terminal_msg = (
             f"✅ *{status_name} Status Save Ho Gaya*\n\n"
-            f"• *Vehicle:* MH12AB1234\n"
+            f"• *Vehicle:* {current_v}\n"
             f"• *Status:* {status_name}\n"
             f"• *Expected GPS Date:* {expected_date}\n\n"
             f"Hum {expected_date} ko GPS signal dobara recheck karenge. Service ticket ki zarurat nahi hai. Thank you!"
         )
-        send_whatsapp_message({"messaging_product": "whatsapp", "to": phone, "text": {"body": terminal_msg}})
+        send_whatsapp_message({
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "text": {"body": terminal_msg},
+        })
         del user_sessions[phone]
 
-    # --- 6. SERVICE TICKET FLOWS (Vehicle Running & Standing) ---
+    # --- 8. SERVICE TICKET FLOWS (Vehicle Running & Standing) ---
     elif action_id in ["STATUS_RUNNING", "STATUS_STANDING"]:
+        current_v = session.get("vehicle", "DL01XY9999")
         payload = build_quick_reply(
             to_phone=phone,
-            body_text="Kya *MH12AB1234* abhi technician visit ke liye available hai?",
-            buttons=[("AVAIL_YES", "Haan, Available"), ("AVAIL_NO", "Abhi Nahi")]
+            body_text=f"Kya *{current_v}* abhi technician visit ke liye available hai?",
+            buttons=[
+                ("AVAIL_YES", "Haan, Available"),
+                ("AVAIL_NO", "Abhi Nahi"),
+            ],
         )
         send_whatsapp_message(payload)
 
@@ -293,7 +380,11 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
         payload = build_quick_reply(
             to_phone=phone,
             body_text="Gaadi kab tak available ho jayegi? Select karein:",
-            buttons=[("HOLD_TOMORROW", "Kal / Tomorrow"), ("HOLD_2DAYS", "2 Din Baad"), ("HOLD_LATER", "Baad Me")]
+            buttons=[
+                ("HOLD_TOMORROW", "Kal / Tomorrow"),
+                ("HOLD_2DAYS", "2 Din Baad"),
+                ("HOLD_LATER", "Baad Me"),
+            ],
         )
         send_whatsapp_message(payload)
 
@@ -301,18 +392,21 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
         send_whatsapp_message({
             "messaging_product": "whatsapp",
             "to": phone,
-            "text": {"body": "⏳ *Request Hold Par Hai*\n\nAapki selected date par hum booking ke liye dobara remind karenge."}
+            "text": {"body": "⏳ *Request Hold Par Hai*\n\nAapki selected date par hum booking ke liye dobara remind karenge."},
         })
         del user_sessions[phone]
 
     elif action_id == "AVAIL_YES":
-        city_rows = [{"id": f"CITY_{idx}", "title": city} for idx, city in enumerate(APPROVED_CITIES)]
-        
+        city_rows = [
+            {"id": f"CITY_{idx}", "title": city}
+            for idx, city in enumerate(APPROVED_CITIES)
+        ]
+
         payload = build_list_menu(
             to_phone=phone,
             body_text="Kripya apni service city select karein:",
             button_text="Select City",
-            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}]
+            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
         )
         send_whatsapp_message(payload)
 
@@ -323,7 +417,11 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
         payload = build_quick_reply(
             to_phone=phone,
             body_text=f"Selected City: *{session['selected_city']}*\n\nTechnician visit ke liye preferred date chunein:",
-            buttons=[("DATE_TODAY", "Aaj / Today"), ("DATE_TOMORROW", "Kal / Tomorrow"), ("DATE_NEXT", "2 Din Baad")]
+            buttons=[
+                ("DATE_TODAY", "Aaj / Today"),
+                ("DATE_TOMORROW", "Kal / Tomorrow"),
+                ("DATE_NEXT", "2 Din Baad"),
+            ],
         )
         send_whatsapp_message(payload)
 
@@ -333,31 +431,44 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
         payload = build_quick_reply(
             to_phone=phone,
             body_text="Apka preferred time slot kaun sa rahega?",
-            buttons=[("SLOT_MORNING", "Subah 🌅"), ("SLOT_AFTERNOON", "Dopahar ☀️"), ("SLOT_EVENING", "Shaam 🌙")]
+            buttons=[
+                ("SLOT_MORNING", "Subah 🌅"),
+                ("SLOT_AFTERNOON", "Dopahar ☀️"),
+                ("SLOT_EVENING", "Shaam 🌙"),
+            ],
         )
         send_whatsapp_message(payload)
 
     elif action_id.startswith("SLOT_"):
         session["selected_slot"] = action_id.replace("SLOT_", "").title()
-        session["step"] = "AWAITING_DRIVER_PHONE"  # Set step lock for text input
+        session["step"] = "AWAITING_DRIVER_PHONE"
 
         ask_driver_msg = (
             "📱 *Driver / Contact Person Phone Number*\n\n"
             "Technician visit ke time kis number par call karna hai? Kripya driver ka 10-digit mobile number message me type karke bhejein:"
         )
-        send_whatsapp_message({"messaging_product": "whatsapp", "to": phone, "text": {"body": ask_driver_msg}})
+        send_whatsapp_message({
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "text": {"body": ask_driver_msg},
+        })
 
     elif action_id == "TICKET_CONFIRM":
+        current_v = session.get("vehicle", "DL01XY9999")
         ticket_msg = (
             f"🎉 *Service Ticket Book Ho Gaya Hai!*\n\n"
             f"• *Ticket ID:* #GPS-89421\n"
-            f"• *Vehicle:* MH12AB1234\n"
+            f"• *Vehicle:* {current_v}\n"
             f"• *City:* {session.get('selected_city')}\n"
             f"• *Slot:* {session.get('selected_slot')}\n"
             f"• *Driver Phone:* {session.get('driver_phone', 'N/A')}\n\n"
             f"Humara technician aane se pehle driver ko issi number par call kar lega."
         )
-        send_whatsapp_message({"messaging_product": "whatsapp", "to": phone, "text": {"body": ticket_msg}})
+        send_whatsapp_message({
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "text": {"body": ticket_msg},
+        })
         del user_sessions[phone]
 
 
