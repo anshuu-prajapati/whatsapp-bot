@@ -17,7 +17,7 @@ WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN")
 
 app = FastAPI(title="GPS Support WhatsApp Bot")
 
-# In-Memory Session State (Use Redis in production)
+# In-Memory Session State
 user_sessions = {}
 
 # Approved Cities for Service Visits
@@ -26,21 +26,12 @@ APPROVED_CITIES = [
     "Sonipat", "Pune", "Bhopal", "Indore", "Hyderabad", "Bangalore", "Ambala"
 ]
 
-# Indian Vehicle Number Regex Pattern
-VEHICLE_REGEX = r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$"
-
-# Hourly Time Slots from 9:00 AM to 7:00 PM
+# 3-Hour Time Slots spanning 9:00 AM to 8:00 PM
 ALL_TIME_SLOTS = [
-    {"id": "SLOT_9_10", "title": "09:00 AM - 10:00 AM", "start_hour": 9},
-    {"id": "SLOT_10_11", "title": "10:00 AM - 11:00 AM", "start_hour": 10},
-    {"id": "SLOT_11_12", "title": "11:00 AM - 12:00 PM", "start_hour": 11},
-    {"id": "SLOT_12_1", "title": "12:00 PM - 01:00 PM", "start_hour": 12},
-    {"id": "SLOT_1_2", "title": "01:00 PM - 02:00 PM", "start_hour": 13},
-    {"id": "SLOT_2_3", "title": "02:00 PM - 03:00 PM", "start_hour": 14},
-    {"id": "SLOT_3_4", "title": "03:00 PM - 04:00 PM", "start_hour": 15},
-    {"id": "SLOT_4_5", "title": "04:00 PM - 05:00 PM", "start_hour": 16},
-    {"id": "SLOT_5_6", "title": "05:00 PM - 06:00 PM", "start_hour": 17},
-    {"id": "SLOT_6_7", "title": "06:00 PM - 07:00 PM", "start_hour": 18},
+    {"id": "SLOT_9_12", "title": "09:00 AM - 12:00 PM", "end_hour": 12},
+    {"id": "SLOT_12_3", "title": "12:00 PM - 03:00 PM", "end_hour": 15},
+    {"id": "SLOT_3_6", "title": "03:00 PM - 06:00 PM", "end_hour": 18},
+    {"id": "SLOT_5_8", "title": "05:00 PM - 08:00 PM", "end_hour": 20},
 ]
 
 # =================================================================
@@ -80,7 +71,7 @@ def build_quick_reply(to_phone: str, body_text: str, buttons: list) -> dict:
     }
 
 def build_list_menu(to_phone: str, body_text: str, button_text: str, sections: list) -> dict:
-    """Creates a Dropdown List Menu (Up to 10 options)"""
+    """Creates a Dropdown List Menu with built-in search support"""
     return {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -116,21 +107,34 @@ def show_main_status_menu(to_phone: str, vehicle_no: str):
     )
     send_whatsapp_message(payload)
 
+def trigger_direct_service_flow(to_phone: str, vehicle_no: str):
+    """Bypasses status menu and initiates direct service booking flow"""
+    payload = build_quick_reply(
+        to_phone=to_phone,
+        body_text=f"Kya *{vehicle_no}* abhi technician visit ke liye available hai?",
+        buttons=[
+            ("AVAIL_YES", "Haan, Available"),
+            ("AVAIL_NO", "Abhi Nahi"),
+        ],
+    )
+    send_whatsapp_message(payload)
+
 def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
-    """Generates time slot options based on current time if 'Today' is selected"""
+    """Generates 3-hour time slot options filtered dynamically for today's time"""
     current_hour = datetime.now().hour
     is_today = "Aaj" in selected_date_str or "Today" in selected_date_str
 
     available_slots = []
     for slot in ALL_TIME_SLOTS:
-        if is_today and slot["start_hour"] <= current_hour:
+        # If today, filter out slots whose end hour has already passed
+        if is_today and slot["end_hour"] <= current_hour:
             continue
         available_slots.append({"id": slot["id"], "title": slot["title"]})
 
     if not available_slots:
         payload = build_quick_reply(
             to_phone=to_phone,
-            body_text="⚠️ Aaj ke liye sabhi time slots full ho chuke hain. Kripya Kal ka slot chunein:",
+            body_text="⚠️ Aaj ke liye sabhi 3-hour slots full ho chuke hain. Kripya Kal ka slot chunein:",
             buttons=[("DATE_TOMORROW", "Kal / Tomorrow")]
         )
         send_whatsapp_message(payload)
@@ -138,27 +142,24 @@ def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
 
     payload = build_list_menu(
         to_phone=to_phone,
-        body_text="Apka preferred time slot kaun sa rahega?",
+        body_text="Apka preferred time slot (3 Hours) kaun sa rahega?",
         button_text="Select Time Slot",
-        sections=[{"title": "Available Slots", "rows": available_slots[:10]}]
+        sections=[{"title": "Available 3-Hour Slots", "rows": available_slots}]
     )
     send_whatsapp_message(payload)
 
 def extract_or_default_vehicle(text: str) -> str:
-    """Extracts full registration plate, or converts any 4-digit number (e.g. 'vehicle1234' -> DL01XY1234)"""
+    """Extracts full registration plate, or converts any 4-digit number (e.g. '8876' -> DL01XY8876)"""
     clean_str = text.upper().replace(" ", "")
 
-    # 1. Search full vehicle registration number (e.g., DL01XY9999, MH12AB1234)
     found = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_str)
     if found:
         return found[0]
 
-    # 2. Extract any 4 digits from message (even if joined with text like 'vehicle1234' or '1234')
     four_digits = re.findall(r"\d{4}", text)
     if four_digits:
         return f"DL01XY{four_digits[0]}"
 
-    # Fallback default if no digits exist at all
     return "DL01XY9999"
 
 def parse_prefilled_ticket(text: str) -> Optional[dict]:
@@ -176,7 +177,7 @@ def parse_prefilled_ticket(text: str) -> Optional[dict]:
         return {
             "vehicle": final_v,
             "city": city_match.group(1).strip(),
-            "slot": slot_match.group(1).strip().title() if slot_match else "09:00 AM - 10:00 AM",
+            "slot": slot_match.group(1).strip().title() if slot_match else "09:00 AM - 12:00 PM",
             "driver_phone": phone_match.group(1).strip() if phone_match else "N/A",
             "date": "Kal"
         }
@@ -304,7 +305,7 @@ def route_flowchart(
             send_whatsapp_message(payload)
             return
 
-    # --- 3. HANDLE GENERAL TEXT (INBOUND GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
+    # --- 3. HANDLE GENERAL TEXT (SERVICE INTENT, INBOUND GREETINGS, OR BULK) ---
     if user_text and not action_id and not session.get("step"):
         clean_text = user_text.upper().replace(" ", "")
 
@@ -319,9 +320,15 @@ def route_flowchart(
             })
             return
 
-        # Direct vehicle extraction (or 4-digit conversion)
         extracted_v = extract_or_default_vehicle(user_text)
         session["vehicle"] = extracted_v
+
+        # 🌟 DIRECT SERVICE INTENT CHECK ("8876 need service", "service chahiye", etc.)
+        if "SERVICE" in user_text.upper() or "MECHANIC" in user_text.upper() or "REPAIR" in user_text.upper():
+            trigger_direct_service_flow(phone, extracted_v)
+            return
+
+        # Otherwise, ask standard vehicle status dropdown menu
         show_main_status_menu(phone, extracted_v)
         return
 
@@ -416,15 +423,7 @@ def route_flowchart(
     # --- 7. SERVICE TICKET FLOWS (Vehicle Running & Standing) ---
     elif action_id in ["STATUS_RUNNING", "STATUS_STANDING"]:
         current_v = session.get("vehicle", "DL01XY9999")
-        payload = build_quick_reply(
-            to_phone=phone,
-            body_text=f"Kya *{current_v}* abhi technician visit ke liye available hai?",
-            buttons=[
-                ("AVAIL_YES", "Haan, Available"),
-                ("AVAIL_NO", "Abhi Nahi"),
-            ],
-        )
-        send_whatsapp_message(payload)
+        trigger_direct_service_flow(phone, current_v)
 
     elif action_id == "AVAIL_NO":
         payload = build_quick_reply(
@@ -450,16 +449,13 @@ def route_flowchart(
         two_days_date = (datetime.now() + timedelta(days=2)).strftime("%d %b %Y")
         session["selected_date"] = f"{two_days_date} (2 Din Baad)"
         
-        city_rows = [
-            {"id": f"CITY_{idx}", "title": city}
-            for idx, city in enumerate(APPROVED_CITIES)
-        ]
+        city_rows = [{"id": f"CITY_{idx}", "title": city} for idx, city in enumerate(APPROVED_CITIES)]
 
         payload = build_list_menu(
             to_phone=phone,
             body_text=f"Visit Date: *{session['selected_date']}*\n\nKripya apni service city select karein:",
             button_text="Select City",
-            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
+            sections=[{"title": "Search Approved Cities", "rows": city_rows[:10]}]
         )
         send_whatsapp_message(payload)
 
@@ -467,30 +463,24 @@ def route_flowchart(
         tomorrow_date = (datetime.now() + timedelta(days=1)).strftime("%d %b %Y")
         session["selected_date"] = f"{tomorrow_date} (Kal)"
         
-        city_rows = [
-            {"id": f"CITY_{idx}", "title": city}
-            for idx, city in enumerate(APPROVED_CITIES)
-        ]
+        city_rows = [{"id": f"CITY_{idx}", "title": city} for idx, city in enumerate(APPROVED_CITIES)]
 
         payload = build_list_menu(
             to_phone=phone,
             body_text=f"Visit Date: *{session['selected_date']}*\n\nKripya apni service city select karein:",
             button_text="Select City",
-            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
+            sections=[{"title": "Search Approved Cities", "rows": city_rows[:10]}]
         )
         send_whatsapp_message(payload)
 
     elif action_id == "AVAIL_YES":
-        city_rows = [
-            {"id": f"CITY_{idx}", "title": city}
-            for idx, city in enumerate(APPROVED_CITIES)
-        ]
+        city_rows = [{"id": f"CITY_{idx}", "title": city} for idx, city in enumerate(APPROVED_CITIES)]
 
         payload = build_list_menu(
             to_phone=phone,
             body_text="Kripya apni service city select karein:",
             button_text="Select City",
-            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
+            sections=[{"title": "Search Approved Cities", "rows": city_rows[:10]}]
         )
         send_whatsapp_message(payload)
 
