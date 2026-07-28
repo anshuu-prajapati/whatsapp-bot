@@ -25,11 +25,11 @@ APPROVED_CITIES = [
     "Sonipat", "Pune", "Bhopal", "Indore", "Hyderabad", "Bangalore", "Ambala"
 ]
 
-# Indian Vehicle Number Regex Pattern (e.g. DL01XY9999, MH12AB1234, HR26DQ5555)
+# Indian Vehicle Number Regex Pattern
 VEHICLE_REGEX = r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$"
 
 # =================================================================
-# 1. HELPER FUNCTIONS FOR INTERACTIVE PAYLOADS & SENDING MESSAGES
+# 1. HELPER FUNCTIONS FOR INTERACTIVE PAYLOADS & PARSING
 # =================================================================
 
 def send_whatsapp_message(payload: dict):
@@ -82,22 +82,43 @@ def build_list_menu(to_phone: str, body_text: str, button_text: str, sections: l
     }
 
 def show_main_status_menu(to_phone: str, vehicle_no: str):
-    """Displays standard initial status options for a given vehicle number"""
+    """Displays single consolidated list menu containing ALL vehicle status options"""
     payload = build_list_menu(
         to_phone=to_phone,
         body_text=f"⚠️ *GPS Signal Warning*\n\nGaadi *{vehicle_no}* se GPS data nahi mil raha hai.\nKripya gaadi ka current status confirm karein:",
         button_text="Select Status",
         sections=[{
-            "title": "Vehicle Status Options",
+            "title": "Vehicle Operating Status",
             "rows": [
                 {"id": "STATUS_RUNNING", "title": "🚛 Vehicle Running"},
                 {"id": "STATUS_STANDING", "title": "🅿️ Standing (2 Days)"},
                 {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
-                {"id": "STATUS_MORE", "title": "➜ More Options"}
+                {"id": "STATUS_BATTERY", "title": "🔋 Battery Removed"},
+                {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
+                {"id": "STATUS_PARKED", "title": "🚫 Long Time Parked"}
             ]
         }]
     )
     send_whatsapp_message(payload)
+
+def parse_prefilled_ticket(text: str) -> Optional[dict]:
+    """Scrapes structured ticket data pasted directly in a WhatsApp text message."""
+    clean_str = text.replace("*", "").strip()
+
+    vehicle_match = re.search(r"Vehicle\s*:\s*([A-Za-z0-9]+)", clean_str, re.IGNORECASE)
+    city_match = re.search(r"City\s*:\s*([A-Za-z0-9\s]+)", clean_str, re.IGNORECASE)
+    slot_match = re.search(r"Slot\s*:\s*([A-Za-z0-9\s]+)", clean_str, re.IGNORECASE)
+    phone_match = re.search(r"(?:Driver\s*Phone|Phone|Mobile|Driver)\s*:\s*(\d{10})", clean_str, re.IGNORECASE)
+
+    if vehicle_match and city_match:
+        return {
+            "vehicle": vehicle_match.group(1).strip().upper(),
+            "city": city_match.group(1).strip(),
+            "slot": slot_match.group(1).strip().title() if slot_match else "Morning",
+            "driver_phone": phone_match.group(1).strip() if phone_match else "N/A",
+            "date": "Kal"
+        }
+    return None
 
 # =================================================================
 # 2. META WEBHOOK ENDPOINTS
@@ -188,48 +209,74 @@ def route_flowchart(
         })
         return
 
-    # --- 2. HANDLE INBOUND TEXT (GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
+    # --- 2. HANDLE PRE-FILLED SINGLE-VEHICLE DATA SCRAPING FIRST ---
+    if user_text and not action_id:
+        parsed_data = parse_prefilled_ticket(user_text)
+        if parsed_data:
+            session.update({
+                "vehicle": parsed_data["vehicle"],
+                "selected_city": parsed_data["city"],
+                "selected_date": parsed_data["date"],
+                "selected_slot": parsed_data["slot"],
+                "driver_phone": parsed_data["driver_phone"],
+                "step": None
+            })
+
+            summary = (
+                f"📋 *Service Ticket Details Confirm Karein:*\n\n"
+                f"• *Vehicle:* {session['vehicle']}\n"
+                f"• *Location:* {session['selected_city']}\n"
+                f"• *Date:* {session['selected_date']}\n"
+                f"• *Slot:* {session['selected_slot']}\n"
+                f"• *Driver Contact:* {session['driver_phone']}"
+            )
+
+            payload = build_quick_reply(
+                to_phone=phone,
+                body_text=summary,
+                buttons=[
+                    ("TICKET_CONFIRM", "Confirm Ticket ✅"),
+                    ("MENU_MAIN", "Cancel Karein ❌"),
+                ],
+            )
+            send_whatsapp_message(payload)
+            return
+
+    # --- 3. HANDLE STANDARD INBOUND TEXT (GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
     if user_text and not action_id and not session.get("step"):
         clean_text = user_text.upper().replace(" ", "")
 
-        # Extract all vehicle numbers found anywhere in the message
-        found_vehicles = re.findall(
-            r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text
-        )
+        # Extract all vehicle numbers from anywhere in the text
+        found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
 
-        # 🌟 FIX: If exactly 1 vehicle plate is detected in the message (even on multiple lines),
-        # ALWAYS route to Single Vehicle Interactive Flow
+        # Single vehicle detected -> Show consolidated status list
         if len(found_vehicles) == 1:
-          extracted_v = found_vehicles[0]
-          session["vehicle"] = extracted_v
-          show_main_status_menu(phone, extracted_v)
-          return
+            extracted_v = found_vehicles[0]
+            session["vehicle"] = extracted_v
+            show_main_status_menu(phone, extracted_v)
+            return
 
-        # Check for Multi-vehicle / Bulk replies (Only if 2 or more vehicles are mentioned)
-        if (
-            len(found_vehicles) > 1
-            or len(re.findall(r"[A-Z]{2}\d{2}", clean_text)) > 1
-        ):
-          summary_reply = process_bulk_whatsapp_reply(user_text)
-          send_whatsapp_message({
-              "messaging_product": "whatsapp",
-              "to": phone,
-              "text": {"body": summary_reply},
-          })
-          return
+        # Check for Multi-vehicle / Bulk replies (if 2 or more vehicles are mentioned)
+        if len(found_vehicles) > 1 or len(re.findall(r"[A-Z]{2}\d{2}", clean_text)) > 1:
+            summary_reply = process_bulk_whatsapp_reply(user_text)
+            send_whatsapp_message({
+                "messaging_product": "whatsapp",
+                "to": phone,
+                "text": {"body": summary_reply},
+            })
+            return
 
-        # If "START" command sent without a plate number
+        # Explicit "START" trigger
         if clean_text == "START":
-          session["vehicle"] = session.get("vehicle", "DL01XY9999")
-          show_main_status_menu(phone, session["vehicle"])
-          return
+            session["vehicle"] = session.get("vehicle", "DL01XY9999")
+            show_main_status_menu(phone, session["vehicle"])
+            return
 
-        # General inbound text ("Hi", "Hello", "Help", or no vehicle mentioned): Ask for Vehicle Number
+        # General inbound text ("Hi", "Hello", "Help"): Prompt for Vehicle Number
         session["step"] = "AWAITING_INBOUND_VEHICLE"
         ask_vehicle_msg = (
             "🙏 *GPS Support Desk Me Aapka Swagat Hai!*\n\n"
-            "Kripya apni gaadi ka number message me type karke bhejein (e.g."
-            " *DL01XY9999*):"
+            "Kripya apni gaadi ka number message me type karke bhejein (e.g. *DL01XY9999*):"
         )
         send_whatsapp_message({
             "messaging_product": "whatsapp",
@@ -238,7 +285,7 @@ def route_flowchart(
         })
         return
 
-    # --- 3. CAPTURE VEHICLE NUMBER IF PREVIOUSLY PROMPTED ---
+    # --- 4. CAPTURE VEHICLE NUMBER IF PREVIOUSLY PROMPTED ---
     if session.get("step") == "AWAITING_INBOUND_VEHICLE" and user_text:
         clean_text = user_text.upper().replace(" ", "")
         found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
@@ -256,7 +303,7 @@ def route_flowchart(
             })
             return
 
-    # --- 4. CAPTURE DRIVER PHONE NUMBER FOR SINGLE-VEHICLE TICKET ---
+    # --- 5. CAPTURE DRIVER PHONE NUMBER FOR SINGLE-VEHICLE TICKET ---
     if session.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
         digits = re.sub(r"\D", "", user_text)
         if len(digits) >= 10:
@@ -291,30 +338,11 @@ def route_flowchart(
             })
             return
 
-    # --- 5. MAIN MENU RE-ENTRY ---
+    # --- 6. MAIN MENU RE-ENTRY ---
     if action_id == "MENU_MAIN":
         current_v = session.get("vehicle", "DL01XY9999")
         show_main_status_menu(phone, current_v)
         return
-
-    # --- 6. EXTENDED STATUS OPTIONS MENU ---
-    elif action_id == "STATUS_MORE":
-        current_v = session.get("vehicle", "DL01XY9999")
-        payload = build_list_menu(
-            to_phone=phone,
-            body_text=f"Kripya *{current_v}* ka sahi operating status chunein:",
-            button_text="Choose Option",
-            sections=[{
-                "title": "Extended Status Options",
-                "rows": [
-                    {"id": "STATUS_BATTERY", "title": "🔋 Battery Removed"},
-                    {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
-                    {"id": "STATUS_PARKED", "title": "🚫 Long Time Parked"},
-                    {"id": "MENU_MAIN", "title": "⬅️ Back Main Menu"},
-                ],
-            }],
-        )
-        send_whatsapp_message(payload)
 
     # --- 7. DIRECT NON-SERVICE FLOWS (Workshop, Battery, Accident, Long Parked) ---
     elif action_id in ["STATUS_WORKSHOP", "STATUS_BATTERY", "STATUS_ACCIDENT", "STATUS_PARKED"]:
