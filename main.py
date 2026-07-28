@@ -62,7 +62,7 @@ def build_quick_reply(to_phone: str, body_text: str, buttons: list) -> dict:
     button_objects = [
         {
             "type": "reply",
-            "reply": {"id": btn_id, "title": title[:20]}  # 20 char limit per button title
+            "reply": {"id": btn_id, "title": title[:20]}
         }
         for btn_id, title in buttons
     ]
@@ -97,10 +97,10 @@ def build_list_menu(to_phone: str, body_text: str, button_text: str, sections: l
     }
 
 def show_main_status_menu(to_phone: str, vehicle_no: str):
-    """Displays single consolidated list menu containing ALL vehicle status options"""
+    """Displays direct status query dropdown menu for a specific vehicle number"""
     payload = build_list_menu(
         to_phone=to_phone,
-        body_text=f"⚠️ *GPS Signal Warning*\n\nGaadi *{vehicle_no}* se GPS data nahi mil raha hai.\nKripya gaadi ka current status confirm karein:",
+        body_text=f"*{vehicle_no}*: Is gaadi ka abhi status kya hai?",
         button_text="Select Status",
         sections=[{
             "title": "Vehicle Operating Status",
@@ -145,20 +145,20 @@ def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
     send_whatsapp_message(payload)
 
 def extract_or_default_vehicle(text: str) -> str:
-    """Extracts 10-digit plate number, or converts 4-digit input (e.g. 9999 -> DL01XY9999)"""
+    """Extracts full registration plate, or converts any 4-digit number (e.g. 'vehicle1234' -> DL01XY1234)"""
     clean_str = text.upper().replace(" ", "")
-    
-    # 1. Search full vehicle registration number
+
+    # 1. Search full vehicle registration number (e.g., DL01XY9999, MH12AB1234)
     found = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_str)
     if found:
         return found[0]
 
-    # 2. Search exact 4 digit input from driver
-    four_digits = re.findall(r"\b\d{4}\b", clean_str)
+    # 2. Extract any 4 digits from message (even if joined with text like 'vehicle1234' or '1234')
+    four_digits = re.findall(r"\d{4}", text)
     if four_digits:
         return f"DL01XY{four_digits[0]}"
 
-    # Fallback default vehicle
+    # Fallback default if no digits exist at all
     return "DL01XY9999"
 
 def parse_prefilled_ticket(text: str) -> Optional[dict]:
