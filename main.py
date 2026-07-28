@@ -2,6 +2,7 @@ import os
 import re
 import requests
 from typing import Optional
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response, Query
 
@@ -27,6 +28,20 @@ APPROVED_CITIES = [
 
 # Indian Vehicle Number Regex Pattern
 VEHICLE_REGEX = r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$"
+
+# Hourly Time Slots from 9:00 AM to 7:00 PM
+ALL_TIME_SLOTS = [
+    {"id": "SLOT_9_10", "title": "09:00 AM - 10:00 AM", "start_hour": 9},
+    {"id": "SLOT_10_11", "title": "10:00 AM - 11:00 AM", "start_hour": 10},
+    {"id": "SLOT_11_12", "title": "11:00 AM - 12:00 PM", "start_hour": 11},
+    {"id": "SLOT_12_1", "title": "12:00 PM - 01:00 PM", "start_hour": 12},
+    {"id": "SLOT_1_2", "title": "01:00 PM - 02:00 PM", "start_hour": 13},
+    {"id": "SLOT_2_3", "title": "02:00 PM - 03:00 PM", "start_hour": 14},
+    {"id": "SLOT_3_4", "title": "03:00 PM - 04:00 PM", "start_hour": 15},
+    {"id": "SLOT_4_5", "title": "04:00 PM - 05:00 PM", "start_hour": 16},
+    {"id": "SLOT_5_6", "title": "05:00 PM - 06:00 PM", "start_hour": 17},
+    {"id": "SLOT_6_7", "title": "06:00 PM - 07:00 PM", "start_hour": 18},
+]
 
 # =================================================================
 # 1. HELPER FUNCTIONS FOR INTERACTIVE PAYLOADS & PARSING
@@ -101,20 +116,50 @@ def show_main_status_menu(to_phone: str, vehicle_no: str):
     )
     send_whatsapp_message(payload)
 
+def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
+    """Generates time slot options based on current time if 'Today' is selected"""
+    current_hour = datetime.now().hour
+    is_today = "Aaj" in selected_date_str or "Today" in selected_date_str
+
+    available_slots = []
+    for slot in ALL_TIME_SLOTS:
+        # Filter out past slots if booking is for Today
+        if is_today and slot["start_hour"] <= current_hour:
+            continue
+        available_slots.append({"id": slot["id"], "title": slot["title"]})
+
+    if not available_slots:
+        # Fallback if no slots remain for today
+        payload = build_quick_reply(
+            to_phone=to_phone,
+            body_text="⚠️ Aaj ke liye sabhi time slots full ho chuke hain. Kripya Kal ka slot chunein:",
+            buttons=[("DATE_TOMORROW", "Kal / Tomorrow")]
+        )
+        send_whatsapp_message(payload)
+        return
+
+    payload = build_list_menu(
+        to_phone=to_phone,
+        body_text="Apka preferred time slot kaun sa rahega?",
+        button_text="Select Time Slot",
+        sections=[{"title": "Available Slots", "rows": available_slots[:10]}]
+    )
+    send_whatsapp_message(payload)
+
 def parse_prefilled_ticket(text: str) -> Optional[dict]:
     """Scrapes structured ticket data pasted directly in a WhatsApp text message."""
     clean_str = text.replace("*", "").strip()
 
     vehicle_match = re.search(r"Vehicle\s*:\s*([A-Za-z0-9]+)", clean_str, re.IGNORECASE)
     city_match = re.search(r"City\s*:\s*([A-Za-z0-9\s]+)", clean_str, re.IGNORECASE)
-    slot_match = re.search(r"Slot\s*:\s*([A-Za-z0-9\s]+)", clean_str, re.IGNORECASE)
+    slot_match = re.search(r"Slot\s*:\s*([A-Za-z0-9\s-]+)", clean_str, re.IGNORECASE)
     phone_match = re.search(r"(?:Driver\s*Phone|Phone|Mobile|Driver)\s*:\s*(\d{10})", clean_str, re.IGNORECASE)
 
     if vehicle_match and city_match:
         return {
             "vehicle": vehicle_match.group(1).strip().upper(),
             "city": city_match.group(1).strip(),
-            "slot": slot_match.group(1).strip().title() if slot_match else "Morning",
+            "slot": slot_match.group(1).strip().title() if slot_match else "09:00 AM - 10:00 AM",
             "driver_phone": phone_match.group(1).strip() if phone_match else "N/A",
             "date": "Kal"
         }
@@ -242,12 +287,18 @@ def route_flowchart(
             send_whatsapp_message(payload)
             return
 
-    # --- 3. HANDLE STANDARD INBOUND TEXT (GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
+    # --- 3. HANDLE GENERAL TEXT (INBOUND GREETINGS, SINGLE VEHICLE QUERIES, OR BULK) ---
     if user_text and not action_id and not session.get("step"):
         clean_text = user_text.upper().replace(" ", "")
 
-        # Extract all vehicle numbers from anywhere in the text
+        # Extract all vehicle numbers anywhere in text
         found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
+
+        # Explicit "START" trigger
+        if clean_text == "START":
+            session["vehicle"] = session.get("vehicle", "DL01XY9999")
+            show_main_status_menu(phone, session["vehicle"])
+            return
 
         # Single vehicle detected -> Show consolidated status list
         if len(found_vehicles) == 1:
@@ -256,7 +307,7 @@ def route_flowchart(
             show_main_status_menu(phone, extracted_v)
             return
 
-        # Check for Multi-vehicle / Bulk replies (if 2 or more vehicles are mentioned)
+        # Multi-vehicle / Bulk replies -> Process via Bedrock/OpenAI LLM parser
         if len(found_vehicles) > 1 or len(re.findall(r"[A-Z]{2}\d{2}", clean_text)) > 1:
             summary_reply = process_bulk_whatsapp_reply(user_text)
             send_whatsapp_message({
@@ -266,13 +317,7 @@ def route_flowchart(
             })
             return
 
-        # Explicit "START" trigger
-        if clean_text == "START":
-            session["vehicle"] = session.get("vehicle", "DL01XY9999")
-            show_main_status_menu(phone, session["vehicle"])
-            return
-
-        # General inbound text ("Hi", "Hello", "Help"): Prompt for Vehicle Number
+        # Plain inbound greeting ("Hi", "Hello", "Help"): Prompt for Vehicle Number
         session["step"] = "AWAITING_INBOUND_VEHICLE"
         ask_vehicle_msg = (
             "🙏 *GPS Support Desk Me Aapka Swagat Hai!*\n\n"
@@ -416,13 +461,48 @@ def route_flowchart(
         )
         send_whatsapp_message(payload)
 
-    elif action_id.startswith("HOLD_"):
+    elif action_id == "HOLD_LATER":
         send_whatsapp_message({
             "messaging_product": "whatsapp",
             "to": phone,
             "text": {"body": "⏳ *Request Hold Par Hai*\n\nAapki selected date par hum booking ke liye dobara remind karenge."},
         })
         del user_sessions[phone]
+
+    elif action_id == "HOLD_2DAYS":
+        # Direct booking for 2 days later
+        two_days_date = (datetime.now() + timedelta(days=2)).strftime("%d %b %Y")
+        session["selected_date"] = f"{two_days_date} (2 Din Baad)"
+        
+        city_rows = [
+            {"id": f"CITY_{idx}", "title": city}
+            for idx, city in enumerate(APPROVED_CITIES)
+        ]
+
+        payload = build_list_menu(
+            to_phone=phone,
+            body_text=f"Visit Date: *{session['selected_date']}*\n\nKripya apni service city select karein:",
+            button_text="Select City",
+            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
+        )
+        send_whatsapp_message(payload)
+
+    elif action_id == "HOLD_TOMORROW":
+        tomorrow_date = (datetime.now() + timedelta(days=1)).strftime("%d %b %Y")
+        session["selected_date"] = f"{tomorrow_date} (Kal)"
+        
+        city_rows = [
+            {"id": f"CITY_{idx}", "title": city}
+            for idx, city in enumerate(APPROVED_CITIES)
+        ]
+
+        payload = build_list_menu(
+            to_phone=phone,
+            body_text=f"Visit Date: *{session['selected_date']}*\n\nKripya apni service city select karein:",
+            button_text="Select City",
+            sections=[{"title": "Approved Cities", "rows": city_rows[:10]}],
+        )
+        send_whatsapp_message(payload)
 
     elif action_id == "AVAIL_YES":
         city_rows = [
@@ -442,33 +522,33 @@ def route_flowchart(
         city_index = int(action_id.split("_")[1])
         session["selected_city"] = APPROVED_CITIES[city_index]
 
-        payload = build_quick_reply(
-            to_phone=phone,
-            body_text=f"Selected City: *{session['selected_city']}*\n\nTechnician visit ke liye preferred date chunein:",
-            buttons=[
-                ("DATE_TODAY", "Aaj / Today"),
-                ("DATE_TOMORROW", "Kal / Tomorrow"),
-                ("DATE_NEXT", "2 Din Baad"),
-            ],
-        )
-        send_whatsapp_message(payload)
+        # Skip date selection if date was pre-selected from 2 Din Baad / Kal
+        if session.get("selected_date"):
+            send_dynamic_time_slots(phone, session["selected_date"])
+        else:
+            payload = build_quick_reply(
+                to_phone=phone,
+                body_text=f"Selected City: *{session['selected_city']}*\n\nTechnician visit ke liye preferred date chunein:",
+                buttons=[
+                    ("DATE_TODAY", "Aaj / Today"),
+                    ("DATE_TOMORROW", "Kal / Tomorrow"),
+                    ("DATE_NEXT", "2 Din Baad"),
+                ],
+            )
+            send_whatsapp_message(payload)
 
     elif action_id in ["DATE_TODAY", "DATE_TOMORROW", "DATE_NEXT"]:
-        session["selected_date"] = action_id.replace("DATE_", "").title()
-
-        payload = build_quick_reply(
-            to_phone=phone,
-            body_text="Apka preferred time slot kaun sa rahega?",
-            buttons=[
-                ("SLOT_MORNING", "Subah 🌅"),
-                ("SLOT_AFTERNOON", "Dopahar ☀️"),
-                ("SLOT_EVENING", "Shaam 🌙"),
-            ],
-        )
-        send_whatsapp_message(payload)
+        date_map = {
+            "DATE_TODAY": "Aaj / Today",
+            "DATE_TOMORROW": "Kal / Tomorrow",
+            "DATE_NEXT": (datetime.now() + timedelta(days=2)).strftime("%d %b %Y")
+        }
+        session["selected_date"] = date_map[action_id]
+        send_dynamic_time_slots(phone, session["selected_date"])
 
     elif action_id.startswith("SLOT_"):
-        session["selected_slot"] = action_id.replace("SLOT_", "").title()
+        slot_obj = next((s for s in ALL_TIME_SLOTS if s["id"] == action_id), None)
+        session["selected_slot"] = slot_obj["title"] if slot_obj else action_id.replace("SLOT_", "")
         session["step"] = "AWAITING_DRIVER_PHONE"
 
         ask_driver_msg = (
@@ -488,6 +568,7 @@ def route_flowchart(
             f"• *Ticket ID:* #GPS-89421\n"
             f"• *Vehicle:* {current_v}\n"
             f"• *City:* {session.get('selected_city')}\n"
+            f"• *Date:* {session.get('selected_date', 'Kal')}\n"
             f"• *Slot:* {session.get('selected_slot')}\n"
             f"• *Driver Phone:* {session.get('driver_phone', 'N/A')}\n\n"
             f"Humara technician aane se pehle driver ko issi number par call kar lega."
