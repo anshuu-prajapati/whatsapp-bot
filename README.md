@@ -114,3 +114,57 @@ The app exposes these endpoints:
 - The current app uses in-memory session storage, so restarting the server will reset active sessions.
 - Approved cities are defined in `main.py` and `bulk_processor.py`.
 - The service booking flow is currently demo-style and uses placeholder ticket IDs.
+
+## Curl command to run for one vehicle
+curl --location 'http://localhost:8000/webhook' \
+--header 'Content-Type: application/json' \
+--data '{
+    "entry": [
+      {
+        "changes": [
+          {
+            "value": {
+              "messages": [
+                {
+                  "from": "918882374849",
+                  "type": "text",
+                  "text": {
+                    "body": "START"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }'
+
+
+
+## Curl command to run for bulk vehicle
+curl --location 'http://localhost:8000/webhook' \
+--header 'Content-Type: application/json' \
+--data '{
+    "entry": [
+      {
+        "changes": [
+          {
+            "value": {
+              "messages": [
+                {
+                  "from": "918882374849",
+                  "type": "text",
+                  "text": {
+                    "body": "BULK_START"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }'
+
+  
