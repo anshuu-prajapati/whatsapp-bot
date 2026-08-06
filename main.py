@@ -500,6 +500,24 @@ def _handle_bulk_followup(phone: str, user_text: str):
             still_missing[plate] = info
             continue
 
+        if llm_item.action_type in ["NON_SERVICE", "OUT_OF_SCOPE"]:
+            status = llm_item.status or (llm_item.action_type.replace("_", " ").title())
+            resolved.append({
+                "plate": plate,
+                "status": status,
+                "city": llm_item.city or "N/A",
+                "date": llm_item.date or "Kal",
+                "slot": llm_item.time_slot or "Anytime",
+            })
+            log_to_csv(
+                phone[-10:], plate,
+                status=status,
+                city=llm_item.city or "N/A",
+                date=llm_item.date or "Kal",
+                slot=llm_item.time_slot or "Anytime",
+            )
+            continue
+
         missing = []
         city  = llm_item.city
         date  = llm_item.date or "Kal"
@@ -513,11 +531,28 @@ def _handle_bulk_followup(phone: str, user_text: str):
             log_to_csv(phone[-10:], plate, status="Service Ticket Raised",
                        city=city, date=date, slot=slot)
 
+    service_tickets = []
+    status_updates = []
+    for v in resolved:
+        if v.get("status") and v["status"] != "Service Ticket Raised":
+            status_updates.append(v)
+        else:
+            service_tickets.append(v)
+
     lines = []
-    if resolved:
+    if service_tickets:
         lines.append("🎫 *Service Tickets Raised:*")
-        for v in resolved:
+        for v in service_tickets:
             lines.append(f"  • *{v['plate']}* → {v['city']} | {v['date']} | {v['slot']}")
+
+    if status_updates:
+        if service_tickets:
+            lines.append("")
+        lines.append("✅ *Status Updates Recorded:*")
+        for v in status_updates:
+            lines.append(
+                f"  • *{v['plate']}* → {v['status']} | {v['city']} | {v['date']} | {v['slot']}"
+            )
 
     if still_missing:
         lines.append("\n⚠️ *Ab Bhi Details Missing:*")
@@ -567,6 +602,18 @@ def _handle_redirect(phone: str):
         "📱 *Alternate Contact Number*\n\n"
         "Theek hai! Kripya us vyakti ka 10-digit mobile number bhejein jisse hum baat kar sakein:"
     )
+
+def _is_anonymous_intent(text: str) -> bool:
+    """Detect if the user is asking for an anonymous reply or to remain anonymous."""
+    if not text:
+        return False
+    lower = text.lower()
+    # common variants / typos
+    anon_keywords = [
+        "anonymous", "anymous", "anonymously", "anonymous answer",
+        "naam mat", "naam nahi", "don't tell", "dont tell", "keep anonymous",
+    ]
+    return any(kw in lower for kw in anon_keywords)
 
 
 def _forward_to_alternate(phone: str, alt_number: str):
@@ -801,6 +848,14 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
     # ── E. All free-text routing — ONE handler wins ───────────────────────────
     if user_text and not action_id and not sess.get("step"):
         clean = user_text.upper().replace(" ", "")
+
+        # Anonymous intent: politely refuse and ask to provide vehicle number or START
+        if _is_anonymous_intent(user_text):
+            send_text(phone,
+                "Maaf kijiye, main sirf G-TRAC vehicle support se jude prashnon mein madad kar sakta hoon.\n\n\n"
+                "Kripya vehicle number ya start type kijiye taaki mai aapki non working vehicle check kar saku"
+            )
+            return
 
         # Step 1: Vehicle numbers FIRST
         found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean)
