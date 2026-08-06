@@ -927,7 +927,7 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
 
         if sess.get("vehicle"):
             send_text(phone,
-                "Agar aap isi vehicle ke baare mein baat kar rahe hain, toh uska current status bata sakte hain,\n"
+                "Kripya vehicle number ya start type kijiye taaki mai aapki non working vehicle check kar saku,\n"
                 "ya agar kisi doosre number par baat karni hai toh woh number bhejein."
             )
             return
