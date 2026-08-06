@@ -1,8 +1,21 @@
+"""
+bulk_processor.py
+-----------------
+LLM-powered parser for bulk vehicle status replies.
+Uses AWS Bedrock Mantle (OpenAI-compatible endpoint) via LangChain.
+
+Upgraded to:
+  - Extract vehicle, status, city, date per reply block
+  - Flag which vehicles have MISSING details
+  - Return structured output for the bot to act on
+"""
+
 import json
 import os
 import re
 import traceback
-from typing import List
+from typing import List, Optional
+
 from dotenv import load_dotenv
 from json_repair import repair_json
 from langchain_core.prompts import PromptTemplate
@@ -11,12 +24,6 @@ from schemas import BulkVehicleExtraction
 
 load_dotenv()
 
-APPROVED_CITIES = [
-    "delhi ncr", "jaipur", "mumbai", "ahmedabad", "kolkata", 
-    "sonipat", "pune", "bhopal", "indore", "hyderabad", 
-    "bangalore", "ambala", "nagpur", "udaipur"
-]
-
 api_key = os.getenv("BEDROCK_API_KEY") or os.getenv("OPENAI_API_KEY") or "dummy_key"
 
 llm = ChatOpenAI(
@@ -24,131 +31,119 @@ llm = ChatOpenAI(
     api_key=api_key,
     model="openai.gpt-oss-120b",
     temperature=0.0,
-    max_tokens=2000,
+    max_tokens=3000,
     timeout=30,
-    max_retries=2
+    max_retries=2,
 )
 
-format_instructions = """
-You MUST output ONLY a JSON object formatted exactly as below:
+APPROVED_CITIES = [
+    "delhi ncr", "jaipur", "mumbai", "ahmedabad", "kolkata",
+    "sonipat", "pune", "bhopal", "indore", "hyderabad",
+    "bangalore", "ambala", "nagpur", "udaipur", "guwahati",
+]
+
+FORMAT_INSTRUCTIONS = """
+Output ONLY a valid JSON object:
 {
   "vehicles": [
     {
       "vehicle_no": "MH12AB1234",
-      "action_type": "TICKET" or "NON_SERVICE" or "OUT_OF_SCOPE",
-      "status": "Workshop" or "Accident" or "Battery Removed" or "Long Parked" or null,
-      "city": "Nagpur" or null,
-      "date": "Kal" or null,
-      "time_slot": "5 PM" or null,
-      "driver_phone": "9876543210" or null,
-      "notes": "details" or null
+      "action_type": "TICKET" | "NON_SERVICE" | "OUT_OF_SCOPE",
+      "status": "Workshop" | "Accident" | "Battery Removed" | "Long Parked" | "Running" | "Service Complete" | "Device Changed" | null,
+      "city": "Nagpur" | null,
+      "date": "Kal" | "2026-08-06" | null,
+      "time_slot": "5 PM" | "Morning" | null,
+      "driver_phone": "9876543210" | null,
+      "notes": "extra details" | null,
+      "missing_fields": ["city", "date"]   // list of fields still needed for TICKET action
     }
   ]
 }
+
+Rules:
+- action_type = TICKET  → customer wants technician visit at a location
+- action_type = NON_SERVICE → workshop / accident / battery / parked (no visit needed)
+- action_type = OUT_OF_SCOPE → engine noise, roadside, unrelated
+- missing_fields → for TICKET entries, list fields from [city, date, time_slot] that are absent
+- If city is present but not in service list, still extract it; caller validates
 """
 
-prompt = PromptTemplate(
-    template="""You are an automated fleet management parser for GPS tracking support.
+PROMPT = PromptTemplate(
+    template="""You are a GPS fleet management assistant parsing customer status update messages.
 
-Analyze the customer's vehicle status update and extract every vehicle mentioned.
-
-Classification Rules:
-1. "action_type": "TICKET" for service bookings/technician visits at a location.
-2. "action_type": "NON_SERVICE" for Workshop, Accident, Battery Removed, or Parked.
-3. "action_type": "OUT_OF_SCOPE" for general mechanic, roadside assistance, or engine noise issues.
+Extract every vehicle mentioned with its status, location and date.
 
 {format_instructions}
 
-Customer Message:
-"{user_raw_text}"
+Customer message:
+\"\"\"{user_raw_text}\"\"\"
 """,
     input_variables=["user_raw_text"],
-    partial_variables={"format_instructions": format_instructions},
+    partial_variables={"format_instructions": FORMAT_INSTRUCTIONS},
 )
 
-chain = prompt | llm
+chain = PROMPT | llm
 
 
-def clean_and_extract_json(text: str) -> dict:
-    """Uses json_repair to parse malformed or markdown-wrapped JSON strings from LLMs."""
-    # Print raw LLM response for debugging in terminal
-    print(f"\n--- RAW LLM RESPONSE ---\n{text}\n------------------------\n")
-
-    # 1. Strip markdown code fences if present
+def _clean_json(text: str) -> dict:
+    print(f"\n--- LLM RAW ---\n{text}\n---\n")
     cleaned = re.sub(r"```(?:json)?", "", text).strip()
-
-    # 2. Extract JSON object substring using Regex
-    json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-    if json_match:
-        cleaned = json_match.group(0).strip()
-
-    # 3. Use json_repair to parse and fix structural flaws
+    match   = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        cleaned = match.group(0)
     repaired = repair_json(cleaned, return_objects=True)
-
     if isinstance(repaired, dict):
         return repaired
-    elif isinstance(repaired, str) and repaired.strip():
+    if isinstance(repaired, str) and repaired.strip():
         return json.loads(repaired)
-
     return {"vehicles": []}
 
 
-def process_bulk_whatsapp_reply(user_raw_text: str) -> str:
+def parse_bulk_reply(user_raw_text: str) -> Optional[BulkVehicleExtraction]:
+    """
+    Calls LLM and returns a BulkVehicleExtraction or None on failure.
+    """
     try:
-        raw_response = chain.invoke({"user_raw_text": user_raw_text})
-        raw_text = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
-
-        json_dict = clean_and_extract_json(raw_text)
-        extracted = BulkVehicleExtraction(**json_dict)
-
+        raw      = chain.invoke({"user_raw_text": user_raw_text})
+        raw_text = raw.content if hasattr(raw, "content") else str(raw)
+        json_dict = _clean_json(raw_text)
+        return BulkVehicleExtraction(**json_dict)
     except Exception as e:
-        print(f"[LLM Extraction Error]: {e}")
+        print(f"[parse_bulk_reply] Error: {e}")
         traceback.print_exc()
-        return "Maaf kijiye, hum aapka message samajh nahi paye. Kripya dobara try karein."
+        return None
 
+
+def summarise_bulk_reply(user_raw_text: str) -> str:
+    """
+    Legacy plain-text summary (kept for compatibility).
+    """
+    extracted = parse_bulk_reply(user_raw_text)
     if not extracted or not extracted.vehicles:
         return "Hum aapke message se gaadiyo ki detail process nahi kar paye. Kripya vehicle number ke saath message bhejein."
 
-    booked_tickets = []
-    saved_statuses = []
-    rejected_locations = []
-    out_of_scope = []
-
+    booked, saved, rejected, oos = [], [], [], []
     for item in extracted.vehicles:
-        v_no = item.vehicle_no.upper()
-
+        v = item.vehicle_no.upper()
         if item.action_type == "TICKET":
-            if item.city:
-                is_valid_city = any(c in item.city.lower() for c in APPROVED_CITIES)
-                if is_valid_city:
-                    driver_info = f" | Driver: {item.driver_phone}" if item.driver_phone else ""
-                    booked_tickets.append(
-                        f"• *{v_no}*: {item.city.title()} | {item.date or 'Kal'} | {item.time_slot or 'Anytime'}{driver_info}"
-                    )
-                else:
-                    rejected_locations.append(f"• *{v_no}*: {item.city.title()} (City not in service list)")
+            if item.city and any(c in item.city.lower() for c in APPROVED_CITIES):
+                d = f" | {item.driver_phone}" if item.driver_phone else ""
+                booked.append(f"• *{v}*: {item.city.title()} | {item.date or 'Kal'} | {item.time_slot or 'Anytime'}{d}")
             else:
-                rejected_locations.append(f"• *{v_no}*: Location missing")
-
+                rejected.append(f"• *{v}*: {item.city or 'Location missing'}")
         elif item.action_type == "NON_SERVICE":
-            saved_statuses.append(f"• *{v_no}*: {item.status or 'Recorded'} (Recheck scheduled)")
-
+            saved.append(f"• *{v}*: {item.status or 'Recorded'}")
         else:
-            out_of_scope.append(f"• *{v_no}*: {item.notes or 'General Issue'} -> Forwarded to Support")
+            oos.append(f"• *{v}*: {item.notes or 'General Issue'}")
 
-    response_msg = "✅ *Bulk Update Processed Successfully!*\n\n"
-
-    if booked_tickets:
-        response_msg += "🎫 *Service Tickets Created:*\n" + "\n".join(booked_tickets) + "\n\n"
-
-    if saved_statuses:
-        response_msg += "📝 *Statuses Recorded (No Visit Needed):*\n" + "\n".join(saved_statuses) + "\n\n"
-
-    if rejected_locations:
-        response_msg += "⚠️ *Location Issues (Action Required):*\n" + "\n".join(rejected_locations) + "\n\n"
-
-    if out_of_scope:
-        response_msg += "📞 *Forwarded to Customer Support:*\n" + "\n".join(out_of_scope) + "\n\n"
-
-    response_msg += "Humari team jald hi aapse sampark karegi. Thank you!"
-    return response_msg
+    msg = "✅ *Bulk Update Processed!*\n\n"
+    if booked:
+        msg += "🎫 *Service Tickets:*\n" + "\n".join(booked) + "\n\n"
+    if saved:
+        msg += "📝 *Statuses Recorded:*\n" + "\n".join(saved) + "\n\n"
+    if rejected:
+        msg += "⚠️ *Location Issues:*\n" + "\n".join(rejected) + "\n\n"
+    if oos:
+        msg += "📞 *Forwarded to Support:*\n" + "\n".join(oos) + "\n\n"
+    msg += "Humari team jald hi sampark karegi. Thank you!"
+    return msg

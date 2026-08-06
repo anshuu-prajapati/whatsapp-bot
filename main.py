@@ -1,38 +1,58 @@
+"""
+main.py — GPS Support WhatsApp Agent Bot
+=========================================
+Key upgrades:
+  • Auto-validates every inbound phone number on first contact (no START needed)
+  • Persistent SQLite sessions — bot never forgets previous chats
+  • /send-outbound endpoint for manual bulk alerts
+  • START curl still works for manual trigger per number
+  • 4-digit plate matching against cached vehicle list
+  • Smarter bulk reply: LLM parses, bot asks follow-up for missing fields
+  • gtrac_caller_number used for outbound WA message routing
+  • Single responsibility router — one handler per message, guaranteed
+"""
+
 import os
 import re
 import requests
 from typing import Optional
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Response, Query
+from fastapi import FastAPI, Request, Response, Query, BackgroundTasks
 
-from bulk_processor import process_bulk_whatsapp_reply
+from session_store import SessionStore, init_db
+from bulk_processor import parse_bulk_reply, summarise_bulk_reply
 from vehicle_api import (
     validate_user,
-    fetch_non_working_vehicles,
-    fetch_vehicle_by_reg,
+    fetch_all_non_working,
+    filter_actionable,
+    find_vehicle_in_list,
     ticket_needs_service,
     ticket_is_active,
     ticket_active_label,
-    chunk_vehicles,
-    build_bulk_chunk_text,
+    GPS_ALERT_MAX_HRS,
+    build_outbound_alert,
     build_driver_escalation_text,
+    chunk_vehicles,
     log_to_csv,
 )
 
 load_dotenv()
 
-META_WA_TOKEN         = os.getenv("META_WA_TOKEN")
-META_PHONE_NUMBER_ID  = os.getenv("META_PHONE_NUMBER_ID")
-WEBHOOK_VERIFY_TOKEN  = os.getenv("WEBHOOK_VERIFY_TOKEN")
+META_WA_TOKEN        = os.getenv("META_WA_TOKEN")
+META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID")
+WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN")
 
-app = FastAPI(title="GPS Support WhatsApp Bot")
+app = FastAPI(title="GPS Support WhatsApp Agent")
 
-user_sessions: dict = {}
+# Persistent session store
+init_db()
+sessions = SessionStore()
 
 APPROVED_CITIES = [
     "Delhi NCR", "Jaipur", "Mumbai", "Ahmedabad", "Kolkata",
     "Sonipat", "Pune", "Bhopal", "Indore", "Hyderabad", "Bangalore", "Ambala",
+    "Nagpur", "Udaipur", "Guwahati",
 ]
 
 ALL_TIME_SLOTS = [
@@ -42,11 +62,7 @@ ALL_TIME_SLOTS = [
     {"id": "SLOT_5_8",   "title": "05:00 PM - 08:00 PM", "end_hour": 20},
 ]
 
-# Keywords that signal "I don't know / talk to someone else" (Feature 4).
-# CRITICAL RULE: Only unambiguous multi-word human-intent phrases.
-# Never include short words ("no", "nahi", "alternate", "dusra") that
-# can appear inside normal vehicle complaint sentences like
-# "HR55AC9838 ye gps nahi chal raha".
+# Redirect keywords — only unambiguous multi-word phrases
 REDIRECT_KEYWORDS = [
     "don't know", "dont know",
     "pata nahi driver ka", "pata nhi driver ka",
@@ -58,18 +74,20 @@ REDIRECT_KEYWORDS = [
     "kisi aur ko bhejo", "forward kar do",
 ]
 
-# =================================================================
-# 1. WHATSAPP SEND HELPERS
-# =================================================================
+ESCALATION_KEYWORDS = [
+    "driver se baat", "driver contact", "driver ko message",
+    "forward to driver", "escalate", "driver se sampark",
+]
+
+# =============================================================================
+# WHATSAPP HELPERS
+# =============================================================================
 
 def send_whatsapp_message(payload: dict):
-    url = f"https://graph.facebook.com/v19.0/{META_PHONE_NUMBER_ID}/messages"
-    headers = {
-        "Authorization": f"Bearer {META_WA_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    response = requests.post(url, json=payload, headers=headers)
-    return response.json()
+    url     = f"https://graph.facebook.com/v19.0/{META_PHONE_NUMBER_ID}/messages"
+    headers = {"Authorization": f"Bearer {META_WA_TOKEN}", "Content-Type": "application/json"}
+    r = requests.post(url, json=payload, headers=headers)
+    return r.json()
 
 
 def send_text(to_phone: str, body: str):
@@ -81,10 +99,6 @@ def send_text(to_phone: str, body: str):
 
 
 def build_quick_reply(to_phone: str, body_text: str, buttons: list) -> dict:
-    button_objects = [
-        {"type": "reply", "reply": {"id": btn_id, "title": title[:20]}}
-        for btn_id, title in buttons
-    ]
     return {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -93,7 +107,10 @@ def build_quick_reply(to_phone: str, body_text: str, buttons: list) -> dict:
         "interactive": {
             "type": "button",
             "body": {"text": body_text},
-            "action": {"buttons": button_objects},
+            "action": {"buttons": [
+                {"type": "reply", "reply": {"id": bid, "title": title[:20]}}
+                for bid, title in buttons
+            ]},
         },
     }
 
@@ -113,432 +130,560 @@ def build_list_menu(to_phone: str, body_text: str, button_text: str, sections: l
 
 
 def show_main_status_menu(to_phone: str, vehicle_no: str):
-    payload = build_list_menu(
+    send_whatsapp_message(build_list_menu(
         to_phone=to_phone,
         body_text=f"*{vehicle_no}*: Is gaadi ka abhi status kya hai?",
         button_text="Select Status",
-        sections=[{
-            "title": "Vehicle Operating Status",
-            "rows": [
-                {"id": "STATUS_RUNNING",  "title": "🚛 Vehicle Running"},
-                {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
-                {"id": "STATUS_BATTERY",  "title": "🔋 Battery Removed"},
-                {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
-            ],
-        }],
-    )
-    send_whatsapp_message(payload)
+        sections=[{"title": "Vehicle Operating Status", "rows": [
+            {"id": "STATUS_RUNNING",  "title": "🚛 Vehicle Running"},
+            {"id": "STATUS_WORKSHOP", "title": "🏢 Workshop"},
+            {"id": "STATUS_BATTERY",  "title": "🔋 Battery Removed"},
+            {"id": "STATUS_ACCIDENT", "title": "🚗 Accident"},
+        ]}],
+    ))
 
 
 def trigger_direct_service_flow(to_phone: str, vehicle_no: str):
-    """Feature 2: Only called when a valid service location is available."""
-    payload = build_quick_reply(
+    send_whatsapp_message(build_quick_reply(
         to_phone=to_phone,
         body_text=f"Kya *{vehicle_no}* abhi technician visit ke liye available hai?",
-        buttons=[
-            ("AVAIL_YES", "Haan, Available"),
-            ("AVAIL_NO",  "Abhi Nahi"),
-        ],
-    )
-    send_whatsapp_message(payload)
+        buttons=[("AVAIL_YES", "Haan, Available"), ("AVAIL_NO", "Abhi Nahi")],
+    ))
 
 
 def send_dynamic_time_slots(to_phone: str, selected_date_str: str):
     current_hour = datetime.now().hour
-    is_today = "Aaj" in selected_date_str or "Today" in selected_date_str
-
-    available_slots = [
+    is_today     = "Aaj" in selected_date_str or "Today" in selected_date_str
+    slots = [
         {"id": s["id"], "title": s["title"]}
         for s in ALL_TIME_SLOTS
         if not (is_today and s["end_hour"] <= current_hour)
     ]
-
-    if not available_slots:
-        payload = build_quick_reply(
+    if not slots:
+        send_whatsapp_message(build_quick_reply(
             to_phone=to_phone,
             body_text="⚠️ Aaj ke liye sabhi slots full hain. Kripya Kal ka slot chunein:",
             buttons=[("DATE_TOMORROW", "Kal / Tomorrow")],
-        )
-        send_whatsapp_message(payload)
+        ))
         return
-
-    payload = build_list_menu(
+    send_whatsapp_message(build_list_menu(
         to_phone=to_phone,
         body_text="Apka preferred time slot (3 Hours) kaun sa rahega?",
         button_text="Select Time Slot",
-        sections=[{"title": "Available 3-Hour Slots", "rows": available_slots}],
+        sections=[{"title": "Available 3-Hour Slots", "rows": slots}],
+    ))
+
+# =============================================================================
+# AUTO VALIDATE + SESSION BOOTSTRAP
+# =============================================================================
+
+def _ensure_user_validated(phone: str) -> bool:
+    """
+    Called automatically on every inbound message.
+    If credentials already cached in session → skip API call.
+    On first contact → validate, cache token/userid/wa_number, cache full vehicle list.
+    Returns True if user is valid, False if not registered.
+    """
+    sess = sessions[phone]
+
+    # Already validated this session
+    if sess.get("api_token") and sess.get("api_userid"):
+        return True
+
+    customer_mobile = phone[-10:]
+    user_info = validate_user(customer_mobile)
+
+    if not user_info:
+        return False
+
+    token  = user_info["token"]
+    userid = user_info["userid"]
+    # Route outbound WA to gtrac_caller_number if available, else original phone
+    caller = user_info.get("gtrac_caller_number", "")
+    wa_out = ("91" + caller.lstrip("0")) if (caller and caller not in ("", "NA")) else phone
+
+    # Fetch and cache full vehicle list
+    all_vehicles  = fetch_all_non_working(token, userid)
+    vehicle_index = {v["vehicle_number"]: v for v in all_vehicles}
+
+    sess["api_token"]     = token
+    sess["api_userid"]    = userid
+    sess["wa_out"]        = wa_out          # number to receive outbound WA alerts
+    sess["vehicle_index"] = vehicle_index   # full dict of all NOT WORKING vehicles
+    sessions.save(phone, sess)
+    return True
+
+
+def _refresh_vehicle_cache(phone: str):
+    """Re-fetches vehicle list and updates session cache."""
+    sess = sessions[phone]
+    token  = sess.get("api_token")
+    userid = sess.get("api_userid")
+    if not token or not userid:
+        return
+    all_vehicles  = fetch_all_non_working(token, userid)
+    vehicle_index = {v["vehicle_number"]: v for v in all_vehicles}
+    sess["vehicle_index"] = vehicle_index
+    sessions.save(phone, sess)
+
+
+# =============================================================================
+# SINGLE VEHICLE LOOKUP
+# =============================================================================
+
+def _lookup_vehicle(phone: str, veh_reg: str) -> Optional[dict]:
+    """
+    Finds a vehicle in the cached index by full plate or last-4-digits.
+    Returns None if not found.
+    """
+    sess         = sessions[phone]
+    vehicle_index = sess.get("vehicle_index", {})
+    vehicles_list = list(vehicle_index.values())
+    return find_vehicle_in_list(vehicles_list, veh_reg)
+
+
+def _handle_single_vehicle_lookup(phone: str, veh_reg: str):
+    """
+    Full decision tree for a single vehicle:
+    1. Not in NOT WORKING list       → show standard status menu
+    2. GPS inactive >= 100 hrs       → inform, stop
+    3. ticket_is_active              → show ticket status, stop
+    4. ticket_needs_service          → start service booking flow
+    5. Unknown status                → show status menu
+    """
+    sess = sessions[phone]
+    sess["vehicle"] = veh_reg
+    sessions.save(phone, sess)
+
+    vehicle = _lookup_vehicle(phone, veh_reg)
+
+    if vehicle is None:
+        show_main_status_menu(phone, veh_reg)
+        return
+
+    ticket  = (vehicle.get("ticket_status") or "").strip()
+    hrs     = vehicle.get("not_working_hrs", 0)
+    gpstime = vehicle.get("gpstime", "N/A")
+
+    if hrs >= GPS_ALERT_MAX_HRS:
+        send_text(phone,
+            f"📋 *{veh_reg}* — GPS Status\n\n"
+            f"• *GPS Not Working Since:* {hrs} hrs\n"
+            f"• *Last GPS Time:* {gpstime}\n"
+            f"• *Ticket Status:* {ticket or 'N/A'}\n\n"
+            "⚠️ Is gaadi ka GPS kaafi time se band hai. "
+            "Humari team already review kar rahi hai. "
+            "Kisi update ke liye hum aapse sampark karenge. 🙏"
+        )
+        return
+
+    if ticket_is_active(ticket):
+        send_text(phone,
+            f"📋 *{veh_reg}* — Ticket Status\n\n"
+            f"• *Current Status:* {ticket_active_label(ticket)}\n"
+            f"• *GPS Not Working Since:* {hrs} hrs\n"
+            f"• *Last GPS Time:* {gpstime}\n\n"
+            "✅ Aapki gaadi par already ek ticket hai aur hamara engineer "
+            "jald hi aapse sampark karega. Kripya thoda wait karein. 🙏"
+        )
+        return
+
+    if ticket_needs_service(ticket):
+        prev = ticket or "No previous ticket"
+        send_text(phone,
+            f"📋 *{veh_reg}* — GPS Status\n\n"
+            f"• *Previous Ticket:* {prev}\n"
+            f"• *GPS Not Working Since:* {hrs} hrs\n\n"
+            "Is gaadi ke liye naya service ticket raise karte hain."
+        )
+        trigger_direct_service_flow(phone, veh_reg)
+        return
+
+    send_text(phone,
+        f"📋 *{veh_reg}* — GPS Status\n\n"
+        f"• *Ticket Status:* {ticket}\n"
+        f"• *GPS Not Working Since:* {hrs} hrs\n"
+        f"• *Last GPS Time:* {gpstime}\n\n"
+        "Kripya neeche se gaadi ka current status select karein:"
     )
-    send_whatsapp_message(payload)
+    show_main_status_menu(phone, veh_reg)
 
 
-def extract_or_default_vehicle(text: str) -> str:
-    clean_str = text.upper().replace(" ", "")
-    found = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_str)
-    if found:
-        return found[0]
-    four_digits = re.findall(r"\d{4}", text)
-    if four_digits:
-        return f"DL01XY{four_digits[0]}"
-    return "DL01XY9999"
+# =============================================================================
+# BULK VEHICLE LOOKUP
+# =============================================================================
+
+def _handle_bulk_vehicle_lookup(phone: str, plates: list, user_text: str):
+    """
+    Multi-vehicle message handler.
+    Uses LLM to parse statuses + intent.
+    Checks each vehicle in cached API data.
+    Sends ONE combined reply. Tracks vehicles needing follow-up.
+    """
+    sess          = sessions[phone]
+    vehicle_index = sess.get("vehicle_index", {})
+
+    send_text(phone, f"⏳ {len(plates)} gaadiyo ki details check ho rahi hain...")
+
+    # Parse with LLM first to understand customer intent per vehicle
+    extracted = parse_bulk_reply(user_text)
+
+    active_tickets = []
+    needs_service  = []
+    high_hours     = []
+    non_service    = []
+    not_found      = []
+    # Vehicles needing follow-up questions (TICKET but missing city/date)
+    pending_followup = {}   # plate → missing_fields list
+
+    llm_map = {}
+    if extracted:
+        for item in extracted.vehicles:
+            llm_map[item.vehicle_no.upper().replace(" ", "")] = item
+
+    for plate in plates:
+        # Look up in cache (full plate or 4-digit)
+        vehicle = find_vehicle_in_list(list(vehicle_index.values()), plate)
+        llm_item = llm_map.get(plate.upper().replace(" ", ""))
+
+        if vehicle is None:
+            not_found.append(plate)
+            continue
+
+        ticket  = (vehicle.get("ticket_status") or "").strip()
+        hrs     = vehicle.get("not_working_hrs", 0)
+        gpstime = vehicle.get("gpstime", "N/A")
+
+        # API-level checks first
+        if hrs >= GPS_ALERT_MAX_HRS:
+            high_hours.append({"plate": plate, "hrs": hrs, "gpstime": gpstime, "ticket": ticket})
+            continue
+
+        if ticket_is_active(ticket):
+            active_tickets.append({"plate": plate, "hrs": hrs, "label": ticket_active_label(ticket)})
+            # Save to CSV
+            log_to_csv(phone[-10:], plate, vehicle.get("driver_name","N/A"),
+                       vehicle.get("driver_number","N/A"), gpstime, ticket_active_label(ticket))
+            continue
+
+        # Use LLM understanding of customer intent
+        if llm_item:
+            if llm_item.action_type == "NON_SERVICE":
+                non_service.append({
+                    "plate": plate, "status": llm_item.status or "Recorded",
+                    "notes": llm_item.notes or ""
+                })
+                log_to_csv(phone[-10:], plate, vehicle.get("driver_name","N/A"),
+                           vehicle.get("driver_number","N/A"), gpstime, llm_item.status or "NON_SERVICE")
+                continue
+
+            if llm_item.action_type == "TICKET":
+                missing = llm_item.missing_fields or []
+                # Validate city
+                if llm_item.city and not any(c.lower() in llm_item.city.lower() for c in [x.lower() for x in APPROVED_CITIES]):
+                    missing = list(set(missing + ["city"]))
+                if missing:
+                    pending_followup[plate] = {"missing": missing, "llm": llm_item}
+                else:
+                    needs_service.append({
+                        "plate": plate, "city": llm_item.city,
+                        "date": llm_item.date or "Kal",
+                        "slot": llm_item.time_slot or "Anytime",
+                        "driver": llm_item.driver_phone or "N/A",
+                        "hrs": hrs,
+                    })
+                    log_to_csv(phone[-10:], plate, vehicle.get("driver_name","N/A"),
+                               vehicle.get("driver_number","N/A"), gpstime, "Service Ticket Raised",
+                               llm_item.city or "N/A", llm_item.date or "Kal", llm_item.time_slot or "Anytime")
+                continue
+
+        # No LLM match but ticket needs service → add to pending
+        pending_followup[plate] = {"missing": ["status", "city", "date"], "llm": None}
+
+    # ── Build combined reply ──────────────────────────────────────────────────
+    lines = ["📋 *Bulk Vehicle Status Update*\n"]
+
+    if active_tickets:
+        lines.append("🔧 *Active Ticket — Engineer Will Call Soon:*")
+        for v in active_tickets:
+            lines.append(f"  • *{v['plate']}* — {v['label']} | ⏱ {v['hrs']}h")
+        lines.append("✅ In gaadiyo par ticket already hai. Hamara engineer jald sampark karega.\n")
+
+    if needs_service:
+        lines.append("🎫 *Service Tickets Raised:*")
+        for v in needs_service:
+            lines.append(f"  • *{v['plate']}* → {v['city']} | {v['date']} | {v['slot']}")
+        lines.append("")
+
+    if non_service:
+        lines.append("📝 *Statuses Recorded (No Visit Needed):*")
+        for v in non_service:
+            lines.append(f"  • *{v['plate']}* — {v['status']}")
+        lines.append("")
+
+    if high_hours:
+        lines.append("🕐 *GPS Long Inactive (>100 hrs) — Under Review:*")
+        for v in high_hours:
+            lines.append(f"  • *{v['plate']}* | ⏱ {v['hrs']}h | Last: {v['gpstime']}")
+        lines.append("")
+
+    if not_found:
+        lines.append("✅ *GPS Working / Not in Issue List:*")
+        for p in not_found:
+            lines.append(f"  • *{p}*")
+        lines.append("")
+
+    if pending_followup:
+        lines.append("⚠️ *Kuch Gaadiyo Ki Details Missing Hain:*")
+        for plate, info in pending_followup.items():
+            missing_str = ", ".join(info["missing"])
+            lines.append(f"  • *{plate}* — zarurat hai: {missing_str}")
+        lines.append("\nKripya in gaadiyo ke liye missing details ek message mein bhejein.")
+
+    send_text(phone, "\n".join(lines))
+
+    # Save pending follow-up state
+    if pending_followup:
+        sess["bulk_pending"] = pending_followup
+        sess["step"]         = "AWAITING_BULK_FOLLOWUP"
+        sessions.save(phone, sess)
+    else:
+        # Clear any old pending state
+        sess.pop("bulk_pending", None)
+        sess.pop("step", None)
+        sessions.save(phone, sess)
 
 
-def parse_prefilled_ticket(text: str) -> Optional[dict]:
-    clean_str = text.replace("*", "").strip()
-    vehicle_match = re.search(r"Vehicle\s*:\s*([A-Za-z0-9]+)", clean_str, re.IGNORECASE)
-    city_match    = re.search(r"City\s*:\s*([A-Za-z0-9\s]+)", clean_str, re.IGNORECASE)
-    slot_match    = re.search(r"Slot\s*:\s*([A-Za-z0-9\s-]+)", clean_str, re.IGNORECASE)
-    phone_match   = re.search(
-        r"(?:Driver\s*Phone|Phone|Mobile|Driver)\s*:\s*(\d{10})", clean_str, re.IGNORECASE
-    )
-    if vehicle_match and city_match:
-        return {
-            "vehicle":      extract_or_default_vehicle(vehicle_match.group(1).strip()),
-            "city":         city_match.group(1).strip(),
-            "slot":         slot_match.group(1).strip().title() if slot_match else "09:00 AM - 12:00 PM",
-            "driver_phone": phone_match.group(1).strip() if phone_match else "N/A",
-            "date":         "Kal",
-        }
-    return None
+def _handle_bulk_followup(phone: str, user_text: str):
+    """
+    Customer replied with missing details for pending bulk vehicles.
+    Parse again with LLM, fill in gaps, raise tickets, ask for anything still missing.
+    """
+    sess    = sessions[phone]
+    pending = sess.get("bulk_pending", {})
+
+    if not pending:
+        sess["step"] = None
+        sessions.save(phone, sess)
+        return
+
+    # Re-parse the follow-up message
+    extracted = parse_bulk_reply(user_text)
+    llm_map   = {}
+    if extracted:
+        for item in extracted.vehicles:
+            llm_map[item.vehicle_no.upper().replace(" ", "")] = item
+
+    resolved = []
+    still_missing = {}
+
+    for plate, info in pending.items():
+        llm_item = llm_map.get(plate.upper().replace(" ", ""))
+        if not llm_item:
+            still_missing[plate] = info
+            continue
+
+        missing = []
+        city  = llm_item.city
+        date  = llm_item.date or "Kal"
+        slot  = llm_item.time_slot or "Anytime"
+        if not city or not any(c.lower() in city.lower() for c in [x.lower() for x in APPROVED_CITIES]):
+            missing.append("city (valid service city)")
+        if missing:
+            still_missing[plate] = {"missing": missing, "llm": llm_item}
+        else:
+            resolved.append({"plate": plate, "city": city, "date": date, "slot": slot})
+            log_to_csv(phone[-10:], plate, status="Service Ticket Raised",
+                       city=city, date=date, slot=slot)
+
+    lines = []
+    if resolved:
+        lines.append("🎫 *Service Tickets Raised:*")
+        for v in resolved:
+            lines.append(f"  • *{v['plate']}* → {v['city']} | {v['date']} | {v['slot']}")
+
+    if still_missing:
+        lines.append("\n⚠️ *Ab Bhi Details Missing:*")
+        for plate, info in still_missing.items():
+            lines.append(f"  • *{plate}* — zarurat hai: {', '.join(info['missing'])}")
+        lines.append("\nKripya in details ke saath reply karein.")
+
+    send_text(phone, "\n".join(lines) if lines else "✅ Sabhi details process ho gayi!")
+
+    if still_missing:
+        sess["bulk_pending"] = still_missing
+    else:
+        sess.pop("bulk_pending", None)
+        sess["step"] = None
+    sessions.save(phone, sess)
 
 
-# =================================================================
-# 2. FEATURE 4 — REDIRECT / ALTERNATE CONTACT HANDLING
-# =================================================================
+# =============================================================================
+# REDIRECT / ALTERNATE CONTACT
+# =============================================================================
 
 def _is_redirect_intent(text: str) -> bool:
-    """
-    Returns True ONLY if the message unambiguously signals
-    'talk to someone else / share another number'.
-
-    CRITICAL: If the message contains a vehicle registration number,
-    this function MUST return False — vehicle messages are never redirects.
-    """
-    # Never trigger on a message that contains a vehicle plate number
     clean = text.upper().replace(" ", "")
     if re.search(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean):
         return False
-
     lower = text.lower().strip()
     return any(kw in lower for kw in REDIRECT_KEYWORDS)
 
 
 def _handle_redirect(phone: str):
-    """
-    Feature 4: Customer said No/Don't know/Share another number.
-    Ask for the alternate contact number and store state.
-    """
-    session = user_sessions.setdefault(phone, {})
-    session["step"] = "AWAITING_ALTERNATE_PHONE"
-    send_text(
-        phone,
+    sess = sessions[phone]
+    sess["step"] = "AWAITING_ALTERNATE_PHONE"
+    sessions.save(phone, sess)
+    send_text(phone,
         "📱 *Alternate Contact Number*\n\n"
-        "Theek hai! Kripya us vyakti ka 10-digit mobile number bhejein jisse hum baat kar sakein:",
+        "Theek hai! Kripya us vyakti ka 10-digit mobile number bhejein jisse hum baat kar sakein:"
     )
 
 
 def _forward_to_alternate(phone: str, alt_number: str):
-    """
-    Sends the same vehicle / conversation context message to the alternate number,
-    then ends the original session.
-    """
-    session = user_sessions.get(phone, {})
-    vehicle = session.get("vehicle", "")
+    sess    = sessions[phone]
+    vehicle = sess.get("vehicle", "")
 
-    # Build forwarding message
-    fwd_lines = [
-        "📋 *GPS Support — Forwarded Message*\n",
-        f"Aapko {phone} ki taraf se forward kiya gaya hai.\n",
-    ]
+    fwd_lines = ["📋 *GPS Support — Forwarded Message*\n", f"Aapko {phone} ki taraf se forward kiya gaya hai.\n"]
     if vehicle:
-        fwd_lines.append(f"• *Vehicle:* {vehicle}")
-        fwd_lines.append(f"• *GPS Status:* NOT WORKING\n")
-    fwd_lines.append(
-        "Kripya is gaadi ka current status batayein ya GPS service book karein. "
-        "Reply karein: *START*"
-    )
-    fwd_body = "\n".join(fwd_lines)
+        fwd_lines += [f"• *Vehicle:* {vehicle}", "• *GPS Status:* NOT WORKING\n"]
+    fwd_lines.append("Kripya is gaadi ka current status batayein ya GPS service book karein. Reply karein: *START*")
 
-    # Normalise alternate number
     alt_digits = re.sub(r"\D", "", alt_number)
     if len(alt_digits) == 10:
         alt_digits = "91" + alt_digits
     elif len(alt_digits) == 11 and alt_digits.startswith("0"):
         alt_digits = "91" + alt_digits[1:]
 
-    send_text(alt_digits, fwd_body)
-    send_text(
-        phone,
-        f"✅ *Message Forward Ho Gaya!*\n\n"
-        f"Hum ne {alt_number} ko message bhej diya hai. "
-        "Woh jald hi reply karenge. Thank you!",
-    )
-    # Clear session
-    if phone in user_sessions:
-        del user_sessions[phone]
+    send_text(alt_digits, "\n".join(fwd_lines))
+    send_text(phone, f"✅ *Message Forward Ho Gaya!*\n\n{alt_number} ko message bhej diya. Woh jald reply karenge.")
+
+    # Transfer the vehicle context to the alternate session then clear original step
+    alt_sess = sessions[alt_digits]
+    if vehicle:
+        alt_sess["vehicle"]     = vehicle
+        alt_sess["referred_by"] = phone
+        sessions.save(alt_digits, alt_sess)
+
+    sess["step"] = None
+    sessions.save(phone, sess)
 
 
-# =================================================================
-# 3. FEATURE 6 — SINGLE VEHICLE LOOKUP BY REG NUMBER
-# =================================================================
-
-def _handle_single_vehicle_lookup(phone: str, veh_reg: str):
-    """
-    Single vehicle lookup flow — called for both:
-      • Customer sends just a vehicle number: "HR55AC9838"
-      • Customer sends vehicle + complaint: "HR55AC9838 ye gps nahi chal raha"
-
-    Decision tree:
-      1. Call API → fetch ticket_status + not_working_hrs
-      2. GPS inactive >= 100 hrs → inform, no action
-      3. ticket_is_active (Ticket Raised / Engineer Assigned / In Progress)
-             → tell customer ticket status + "engineer will call you soon"  STOP
-      4. ticket_needs_service (null / Service Back / Completed / Device Removed / Changed)
-             → jump straight into service booking flow
-      5. Vehicle not found in NOT WORKING list → show standard status menu
-    """
-    session = user_sessions.setdefault(phone, {})
-    session["vehicle"] = veh_reg
-
-    token  = session.get("api_token")
-    userid = session.get("api_userid")
-
-    if token and userid:
-        send_text(phone, f"⏳ *{veh_reg}* ki details check ho rahi hain...")
-        vehicle = fetch_vehicle_by_reg(token, userid, veh_reg)
-    else:
-        vehicle = None
-
-    # ── Vehicle not found in NOT WORKING list ──────────────────────────
-    if vehicle is None:
-        # Could be working fine or not in this account — show standard menu
-        show_main_status_menu(phone, veh_reg)
-        return
-
-    ticket = (vehicle.get("ticket_status") or "").strip()
-    hrs    = vehicle.get("not_working_hrs", 0)
-    gpstime = vehicle.get("gpstime", "N/A")
-
-    # ── Step 2: GPS inactive >= 100 hrs — no new action needed ─────────
-    if hrs >= 100:
-        send_text(
-            phone,
-            f"📋 *{veh_reg}* — GPS Status\n\n"
-            f"• *GPS Not Working Since:* {hrs} hrs\n"
-            f"• *Last GPS Time:* {gpstime}\n"
-            f"• *Ticket Status:* {ticket if ticket else 'N/A'}\n\n"
-            "⚠️ Is gaadi ka GPS kaafi time se band hai. "
-            "Humari team is case ko already review kar rahi hai. "
-            "Kisi bhi update ke liye hum aapse sampark karenge. 🙏",
-        )
-        return
-
-    # ── Step 3: Active ticket already exists — inform, do NOT book again ─
-    if ticket_is_active(ticket):
-        label = ticket_active_label(ticket)
-        send_text(
-            phone,
-            f"📋 *{veh_reg}* — Ticket Status\n\n"
-            f"• *Current Status:* {label}\n"
-            f"• *GPS Not Working Since:* {hrs} hrs\n"
-            f"• *Last GPS Time:* {gpstime}\n\n"
-            "✅ Aapki gaadi par already ek ticket hai aur hamara engineer "
-            "jald hi aapse sampark karega. Kripya thoda wait karein. 🙏",
-        )
-        return
-
-    # ── Step 4: Needs fresh service — continue booking flow ────────────
-    if ticket_needs_service(ticket):
-        status_display = ticket if ticket else "No previous ticket"
-        send_text(
-            phone,
-            f"📋 *{veh_reg}* — GPS Status\n\n"
-            f"• *Previous Ticket:* {status_display}\n"
-            f"• *GPS Not Working Since:* {hrs} hrs\n\n"
-            "Is gaadi ke liye naya service ticket raise karte hain.",
-        )
-        trigger_direct_service_flow(phone, veh_reg)
-        return
-
-    # ── Step 5: Unknown/unrecognised ticket status — show status menu ──
-    send_text(
-        phone,
-        f"📋 *{veh_reg}* — GPS Status\n\n"
-        f"• *Ticket Status:* {ticket}\n"
-        f"• *GPS Not Working Since:* {hrs} hrs\n"
-        f"• *Last GPS Time:* {gpstime}\n\n"
-        "Kripya neeche se gaadi ka current status select karein:",
-    )
-    show_main_status_menu(phone, veh_reg)
-
-
-# =================================================================
-# 4. START / BULK_START TRIGGER HANDLERS
-# =================================================================
-
-def handle_start_trigger(phone: str):
-    customer_mobile = phone[-10:]
-    send_text(phone, "⏳ Aapki details verify ki ja rahi hain, ek moment...")
-
-    user_info = validate_user(customer_mobile)
-    if not user_info:
-        send_text(
-            phone,
-            "❌ Aapka number hamare system mein registered nahi hai. "
-            "Kripya support team se sampark karein.",
-        )
-        return
-
-    token  = user_info["token"]
-    userid = user_info["userid"]
-
-    # Cache credentials in session for Feature 6 lookups
-    session = user_sessions.setdefault(phone, {})
-    session["api_token"]  = token
-    session["api_userid"] = userid
-
-    # fetch_non_working_vehicles already applies Feature 1 + Feature 3 filters
-    vehicles = fetch_non_working_vehicles(token, userid)
-
-    if not vehicles:
-        send_text(
-            phone,
-            "✅ Aapke account mein abhi koi GPS issue nahi hai jiske liye action needed hai. "
-            "Sab theek lag raha hai!",
-        )
-        return
-
-    for v in vehicles:
-        log_to_csv(
-            customer_mobile=customer_mobile,
-            vehicle_number=v["vehicle_number"],
-            driver_name=v["driver_name"],
-            driver_number=v["driver_number"],
-            gps_last_time=v["gpstime"],
-            status=v["mode"],
-        )
-
-    session["fetched_vehicles"] = {v["vehicle_number"]: v for v in vehicles}
-
-    if len(vehicles) == 1:
-        v = vehicles[0]
-        session["vehicle"] = v["vehicle_number"]
-        show_main_status_menu(phone, v["vehicle_number"])
-    else:
-        # Feature 5: one combined chunked message, not separate per-vehicle messages
-        _send_bulk_chunks(phone, vehicles)
-
-
-def handle_bulk_start_trigger(phone: str):
-    customer_mobile = phone[-10:]
-    send_text(phone, "⏳ Bulk data fetch ho raha hai, ek moment...")
-
-    user_info = validate_user(customer_mobile)
-    if not user_info:
-        send_text(
-            phone,
-            "❌ Aapka number hamare system mein registered nahi hai. "
-            "Kripya support team se sampark karein.",
-        )
-        return
-
-    token  = user_info["token"]
-    userid = user_info["userid"]
-
-    session = user_sessions.setdefault(phone, {})
-    session["api_token"]  = token
-    session["api_userid"] = userid
-
-    vehicles = fetch_non_working_vehicles(token, userid)
-
-    if not vehicles:
-        send_text(
-            phone,
-            "✅ Aapke account mein abhi koi GPS issue nahi hai jiske liye action needed hai.",
-        )
-        return
-
-    for v in vehicles:
-        log_to_csv(
-            customer_mobile=customer_mobile,
-            vehicle_number=v["vehicle_number"],
-            driver_name=v["driver_name"],
-            driver_number=v["driver_number"],
-            gps_last_time=v["gpstime"],
-            status=v["mode"],
-        )
-
-    session["fetched_vehicles"] = {v["vehicle_number"]: v for v in vehicles}
-    _send_bulk_chunks(phone, vehicles)
-
-
-def _send_bulk_chunks(phone: str, vehicles: list):
-    """Feature 5: Sends combined chunks — NOT one message per vehicle."""
-    chunks = chunk_vehicles(vehicles, size=10)
-    total  = len(chunks)
-    for idx, chunk in enumerate(chunks, start=1):
-        body = build_bulk_chunk_text(chunk, chunk_num=idx, total_chunks=total)
-        send_text(phone, body)
-        print(f"[BulkChunk] Sent chunk {idx}/{total} to {phone}")
-
-
-# =================================================================
-# 5. DRIVER ESCALATION ROUTING
-# =================================================================
-
-ESCALATION_KEYWORDS = [
-    "driver se baat", "driver contact", "driver ko message",
-    "forward to driver", "escalate", "driver se sampark",
-]
-
+# =============================================================================
+# DRIVER ESCALATION
+# =============================================================================
 
 def _check_driver_escalation(phone: str, text: str) -> bool:
-    session = user_sessions.get(phone, {})
-    fetched = session.get("fetched_vehicles", {})
-    if not fetched:
+    sess          = sessions[phone]
+    vehicle_index = sess.get("vehicle_index", {})
+    if not vehicle_index:
         return False
 
-    lower_text = text.lower()
-    if not any(kw in lower_text for kw in ESCALATION_KEYWORDS):
+    lower = text.lower()
+    if not any(kw in lower for kw in ESCALATION_KEYWORDS):
         return False
 
     clean = text.upper().replace(" ", "")
     found = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean)
-    target_vehicle = None
-
+    target = None
     for plate in found:
-        if plate in fetched:
-            target_vehicle = fetched[plate]
+        if plate in vehicle_index:
+            target = vehicle_index[plate]
             break
+    if not target and len(vehicle_index) == 1:
+        target = next(iter(vehicle_index.values()))
 
-    if not target_vehicle and len(fetched) == 1:
-        target_vehicle = next(iter(fetched.values()))
-
-    if not target_vehicle:
-        send_text(phone, "⚠️ Kripya vehicle number bhi mention karein taaki hum sahi driver ko forward kar sakein.")
+    if not target:
+        send_text(phone, "⚠️ Kripya vehicle number bhi mention karein taaki hum sahi driver ko contact kar sakein.")
         return True
 
-    driver_no = target_vehicle.get("driver_number", "")
-    if not driver_no or len(re.sub(r"\D", "", driver_no)) < 10:
-        send_text(phone, f"⚠️ *{target_vehicle['vehicle_number']}* ke driver ka number hamare records mein nahi hai.")
+    driver_no = target.get("driver_number", "")
+    digits    = re.sub(r"\D", "", driver_no)
+    if len(digits) < 10:
+        send_text(phone, f"⚠️ *{target['vehicle_number']}* ke driver ka number hamare records mein nahi hai.")
         return True
 
-    escalation_body = build_driver_escalation_text(target_vehicle)
-    driver_wa_no = re.sub(r"\D", "", driver_no)
-    if len(driver_wa_no) == 10:
-        driver_wa_no = "91" + driver_wa_no
-
-    send_whatsapp_message({"messaging_product": "whatsapp", "to": driver_wa_no, "text": {"body": escalation_body}})
-    send_text(
-        phone,
-        f"✅ *{target_vehicle['vehicle_number']}* ke driver ({target_vehicle['driver_name']}) "
-        "ko WhatsApp message bhej diya gaya hai. Woh jald hi reply karenge.",
+    wa_driver = ("91" + digits) if len(digits) == 10 else digits
+    send_whatsapp_message({"messaging_product": "whatsapp", "to": wa_driver,
+                           "text": {"body": build_driver_escalation_text(target)}})
+    send_text(phone,
+        f"✅ *{target['vehicle_number']}* ke driver ({target['driver_name']}) "
+        "ko WhatsApp message bhej diya gaya. Woh jald reply karenge."
     )
     return True
 
 
-# =================================================================
-# 6. META WEBHOOK ENDPOINTS
-# =================================================================
+# =============================================================================
+# OUTBOUND ALERT — manual trigger endpoint
+# =============================================================================
+
+@app.post("/send-outbound")
+async def send_outbound(request: Request, background_tasks: BackgroundTasks):
+    """
+    Manual trigger for outbound GPS alerts.
+    Body: { "phone": "918882374849" }
+    Validates the number, fetches non-working vehicles filtered by:
+      - ticket_status actionable (null / service back / completed / device removed / changed)
+      - GPS inactive < 100 hrs
+    Sends chunked WhatsApp alert to gtrac_caller_number (or the provided phone).
+    """
+    body  = await request.json()
+    phone = str(body.get("phone", "")).strip()
+    if not phone:
+        return {"error": "phone required"}
+
+    background_tasks.add_task(_run_outbound_alert, phone)
+    return {"status": "queued", "phone": phone}
+
+
+def _run_outbound_alert(phone: str):
+    customer_mobile = phone[-10:]
+    user_info = validate_user(customer_mobile)
+
+    if not user_info:
+        print(f"[Outbound] {phone} not registered")
+        return
+
+    token  = user_info["token"]
+    userid = user_info["userid"]
+    caller = user_info.get("gtrac_caller_number", "")
+    wa_out = ("91" + caller.lstrip("0")) if (caller and caller not in ("", "NA")) else phone
+
+    # Cache in session
+    sess = sessions[phone]
+    sess["api_token"]  = token
+    sess["api_userid"] = userid
+    sess["wa_out"]     = wa_out
+    sessions.save(phone, sess)
+
+    all_vehicles = fetch_all_non_working(token, userid)
+    actionable   = filter_actionable(all_vehicles)
+
+    if not actionable:
+        send_text(wa_out, "✅ Aapke account mein abhi koi actionable GPS issue nahi hai.")
+        return
+
+    # Cache vehicle index for follow-up inbound messages
+    sess["vehicle_index"] = {v["vehicle_number"]: v for v in all_vehicles}
+    sessions.save(phone, sess)
+    # Also cache under wa_out if different
+    if wa_out != phone:
+        out_sess = sessions[wa_out]
+        out_sess["api_token"]     = token
+        out_sess["api_userid"]    = userid
+        out_sess["vehicle_index"] = sess["vehicle_index"]
+        sessions.save(wa_out, out_sess)
+
+    # Send chunked alert messages
+    messages = build_outbound_alert(actionable)
+    for msg in messages:
+        send_text(wa_out, msg)
+        print(f"[Outbound] Sent chunk to {wa_out}")
+
+
+# =============================================================================
+# WEBHOOK ENDPOINTS
+# =============================================================================
 
 @app.get("/webhook")
 @app.get("/webhook/")
@@ -562,8 +707,8 @@ async def handle_webhook(request: Request):
         if not messages:
             return {"status": "no message"}
 
-        message    = messages[0]
-        from_phone = message["from"]
+        message     = messages[0]
+        from_phone  = message["from"]
         selected_id = None
         user_text   = None
 
@@ -576,289 +721,126 @@ async def handle_webhook(request: Request):
         elif message["type"] == "text":
             user_text = message["text"]["body"].strip()
 
-        if from_phone not in user_sessions:
-            user_sessions[from_phone] = {}
+        # Ensure session exists
+        if from_phone not in sessions:
+            sessions[from_phone] = {}
 
         route_flowchart(from_phone, selected_id, user_text)
 
     except Exception as e:
         print(f"[Webhook Error]: {e}")
+        import traceback; traceback.print_exc()
 
     return {"status": "ok"}
 
 
-# =================================================================
-# 6b. BULK VEHICLE LOOKUP — check each plate against API first
-# =================================================================
+# =============================================================================
+# ROUTER ENGINE
+# =============================================================================
 
-def _handle_bulk_vehicle_lookup(phone: str, plates: list, user_text: str):
-    """
-    Customer sent multiple vehicle numbers in one message.
-    For each plate:
-      1. Check API → ticket_status + not_working_hrs
-      2. GPS inactive >= 100 hrs        → mark as "No action needed"
-      3. ticket_is_active               → tell customer ticket status + engineer call soon
-      4. ticket_needs_service           → add to "needs booking" list
-      5. Not found in NOT WORKING list  → add to "needs status update" list
-
-    Sends ONE combined reply covering all vehicles.
-    Falls back to LLM bulk processor only if no API credentials in session.
-    """
-    session = user_sessions.setdefault(phone, {})
-    token  = session.get("api_token")
-    userid = session.get("api_userid")
-
-    # No API credentials — fall back to LLM processor
-    if not token or not userid:
-        summary_reply = process_bulk_whatsapp_reply(user_text)
-        send_text(phone, summary_reply)
-        return
-
-    send_text(phone, f"⏳ {len(plates)} gaadiyo ki details check ho rahi hain...")
-
-    active_tickets   = []   # already being handled
-    needs_service    = []   # needs a new ticket
-    high_hours       = []   # >= 100 hrs inactive
-    not_found        = []   # not in NOT WORKING list
-
-    for plate in plates:
-        vehicle = fetch_vehicle_by_reg(token, userid, plate)
-
-        if vehicle is None:
-            not_found.append(plate)
-            continue
-
-        ticket  = (vehicle.get("ticket_status") or "").strip()
-        hrs     = vehicle.get("not_working_hrs", 0)
-        gpstime = vehicle.get("gpstime", "N/A")
-
-        if hrs >= 100:
-            high_hours.append({"plate": plate, "hrs": hrs, "gpstime": gpstime, "ticket": ticket})
-        elif ticket_is_active(ticket):
-            active_tickets.append({"plate": plate, "hrs": hrs, "label": ticket_active_label(ticket)})
-        elif ticket_needs_service(ticket):
-            needs_service.append({"plate": plate, "hrs": hrs, "ticket": ticket})
-        else:
-            # Unknown status — treat like needs_service
-            needs_service.append({"plate": plate, "hrs": hrs, "ticket": ticket})
-
-    # ── Build one combined reply ────────────────────────────────────────
-    lines = ["📋 *Bulk Vehicle Status Check*\n"]
-
-    if active_tickets:
-        lines.append("🔧 *Active Ticket — Engineer Will Call Soon:*")
-        for v in active_tickets:
-            lines.append(f"  • *{v['plate']}* — {v['label']} | ⏱ {v['hrs']}h")
-        lines.append(
-            "\n✅ In gaadiyo par ticket already hai. "
-            "Hamara engineer jald hi driver se sampark karega. Kripya wait karein.\n"
-        )
-
-    if needs_service:
-        lines.append("⚠️ *New Service Needed:*")
-        for v in needs_service:
-            tag = f" [{v['ticket']}]" if v["ticket"] else ""
-            lines.append(f"  • *{v['plate']}*{tag} | ⏱ {v['hrs']}h")
-        lines.append(
-            "\nIn gaadiyo ke liye naya service ticket raise karna hoga. "
-            "Kripya vehicle number aur service city ke saath reply karein.\n"
-        )
-
-    if high_hours:
-        lines.append("🕐 *GPS Long Inactive (>100 hrs) — Under Review:*")
-        for v in high_hours:
-            lines.append(f"  • *{v['plate']}* | ⏱ {v['hrs']}h | Last: {v['gpstime']}")
-        lines.append(
-            "\nIn gaadiyo ka GPS kaafi time se band hai. "
-            "Humari team already in cases ko review kar rahi hai.\n"
-        )
-
-    if not_found:
-        lines.append("✅ *GPS Working / Not in Issue List:*")
-        for plate in not_found:
-            lines.append(f"  • *{plate}*")
-        lines.append("")
-
-    send_text(phone, "\n".join(lines))
-
-    # If there are vehicles needing service, store first one in session
-    # so customer can continue booking flow immediately
-    if needs_service:
-        session["vehicle"] = needs_service[0]["plate"]
-
-
-# =================================================================
-# 7. ROUTER ENGINE
-# =================================================================
-
-def route_flowchart(
-    phone: str,
-    action_id: Optional[str] = None,
-    user_text: Optional[str] = None,
-):
-    session = user_sessions[phone]
-
-    # ----------------------------------------------------------------
-    # A. START trigger
-    # ----------------------------------------------------------------
+def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Optional[str] = None):
+    # ── A. START trigger (manual curl or WhatsApp text) ──────────────────────
     if user_text and user_text.strip().upper() == "START":
-        handle_start_trigger(phone)
+        _run_outbound_alert(phone)
         return
 
-    # ----------------------------------------------------------------
-    # B. BULK_START trigger
-    # ----------------------------------------------------------------
-    if user_text and user_text.strip().upper() == "BULK_START":
-        handle_bulk_start_trigger(phone)
-        return
+    # ── B. AUTO-VALIDATE on every inbound message ─────────────────────────────
+    if not action_id:   # only for text messages, not button presses
+        valid = _ensure_user_validated(phone)
+        if not valid:
+            send_text(phone,
+                "❌ Aapka number hamare system mein registered nahi hai. "
+                "Kripya support team se sampark karein."
+            )
+            return
 
-    # ----------------------------------------------------------------
-    # C. AWAITING_ALTERNATE_PHONE step  (Fix 5: state cleared after valid number)
-    # ----------------------------------------------------------------
-    if session.get("step") == "AWAITING_ALTERNATE_PHONE" and user_text:
+    sess = sessions[phone]
+
+    # ── C. AWAITING_ALTERNATE_PHONE ───────────────────────────────────────────
+    if sess.get("step") == "AWAITING_ALTERNATE_PHONE" and user_text:
         digits = re.sub(r"\D", "", user_text)
         if len(digits) >= 10:
-            # Fix 5+7: _forward_to_alternate clears session — no further handler runs
             _forward_to_alternate(phone, digits[-10:])
         else:
             send_text(phone, "❌ Kripya valid 10-digit mobile number bhejein:")
-        return   # <-- hard return; nothing else runs after this step
+        return
 
-    # ----------------------------------------------------------------
-    # D. All free-text routing — single entry point, one handler wins
-    # Fix 6: Only ONE of the branches below can ever execute per message.
-    # ----------------------------------------------------------------
-    if user_text and not action_id and not session.get("step"):
-        clean_text = user_text.upper().replace(" ", "")
+    # ── D. AWAITING_BULK_FOLLOWUP ─────────────────────────────────────────────
+    if sess.get("step") == "AWAITING_BULK_FOLLOWUP" and user_text:
+        _handle_bulk_followup(phone, user_text)
+        return
 
-        # ── Step 1: Detect vehicle plate number FIRST (Fix 1, Fix 3, Fix 4) ──
-        found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean_text)
+    # ── E. All free-text routing — ONE handler wins ───────────────────────────
+    if user_text and not action_id and not sess.get("step"):
+        clean = user_text.upper().replace(" ", "")
 
-        # Multi-vehicle bulk reply — check API for each plate first
+        # Step 1: Vehicle numbers FIRST
+        found_vehicles = re.findall(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean)
+
+        # Also check 4-digit codes
+        if not found_vehicles:
+            four_digits = re.findall(r"\b\d{4}\b", user_text)
+            if four_digits:
+                vehicle_index = sess.get("vehicle_index", {})
+                from vehicle_api import find_vehicle_in_list
+                matched = find_vehicle_in_list(list(vehicle_index.values()), four_digits[0])
+                if matched:
+                    found_vehicles = [matched["vehicle_number"]]
+
         if len(found_vehicles) > 1:
             _handle_bulk_vehicle_lookup(phone, found_vehicles, user_text)
-            return  # done — no other handler
+            return
 
-        # Single vehicle number present → always go to API lookup (Fix 3, Fix 4, Fix 7)
         if len(found_vehicles) == 1:
-            extracted_v = found_vehicles[0]
-            # Never treat a vehicle-number message as redirect or general issue
-            _handle_single_vehicle_lookup(phone, extracted_v)
-            return  # done — no other handler
+            _handle_single_vehicle_lookup(phone, found_vehicles[0])
+            return
 
-        # ── Step 2: No vehicle number — check driver escalation ──
+        # Step 2: Driver escalation
         if _check_driver_escalation(phone, user_text):
-            return  # done
+            return
 
-        # ── Step 3: Pre-filled structured ticket (Vehicle: X, City: Y …) ──
-        parsed_data = parse_prefilled_ticket(user_text)
-        if parsed_data:
-            city = parsed_data["city"]
-            city_valid = any(c.lower() in city.lower() for c in APPROVED_CITIES)
-            if not city_valid:
-                send_text(
-                    phone,
-                    f"⚠️ *{city}* abhi hamari service cities mein nahi hai.\n\n"
-                    "Supported cities: " + ", ".join(APPROVED_CITIES),
-                )
-                return
-            session.update({
-                "vehicle":       parsed_data["vehicle"],
-                "selected_city": parsed_data["city"],
-                "selected_date": parsed_data["date"],
-                "selected_slot": parsed_data["slot"],
-                "driver_phone":  parsed_data["driver_phone"],
-                "step":          None,
-            })
-            summary = (
-                f"📋 *Service Ticket Details Confirm Karein:*\n\n"
-                f"• *Vehicle:* {session['vehicle']}\n"
-                f"• *Location:* {session['selected_city']}\n"
-                f"• *Date:* {session['selected_date']}\n"
-                f"• *Slot:* {session['selected_slot']}\n"
-                f"• *Driver Contact:* {session['driver_phone']}"
-            )
-            payload = build_quick_reply(
-                to_phone=phone,
-                body_text=summary,
-                buttons=[
-                    ("TICKET_CONFIRM", "Confirm Ticket ✅"),
-                    ("MENU_MAIN",      "Cancel Karein ❌"),
-                ],
-            )
-            send_whatsapp_message(payload)
-            return  # done
-
-        # ── Step 4: Redirect intent (Fix 2) — ONLY when no vehicle number found ──
+        # Step 3: Redirect intent
         if _is_redirect_intent(user_text):
             _handle_redirect(phone)
-            return  # done
+            return
 
-        # ── Step 5: Direct service keywords ──
+        # Step 4: Service keywords
         if any(kw in user_text.upper() for kw in ["SERVICE", "MECHANIC", "REPAIR"]):
-            extracted_v = extract_or_default_vehicle(user_text)
-            session["vehicle"] = extracted_v
-            trigger_direct_service_flow(phone, extracted_v)
-            return  # done
+            v = sess.get("vehicle", "DL01XY9999")
+            trigger_direct_service_flow(phone, v)
+            return
 
-        # ── Step 6: Fallback — show standard status menu ──
-        extracted_v = extract_or_default_vehicle(user_text)
-        session["vehicle"] = extracted_v
-        show_main_status_menu(phone, extracted_v)
-        return  # done
+        # Step 5: Fallback greeting / unknown
+        send_text(phone,
+            "👋 Namaste! GPS Support Bot mein aapka swagat hai.\n\n"
+            "Aap apna *vehicle number* bhejein ya *START* type karein "
+            "apni gaadiyon ka GPS status check karne ke liye."
+        )
+        return
 
-    # ----------------------------------------------------------------
-    # H. AWAITING_DRIVER_PHONE step
-    # ----------------------------------------------------------------
-    if session.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
+    # ── F. AWAITING_DRIVER_PHONE ─────────────────────────────────────────────
+    if sess.get("step") == "AWAITING_DRIVER_PHONE" and user_text:
         digits = re.sub(r"\D", "", user_text)
-
         if len(digits) >= 10:
-            # Valid phone number received — save and move forward
-            session["driver_phone"] = digits[-10:]
-            session["step"]         = None
-            current_v = session.get("vehicle", "DL01XY9999")
-            summary = (
-                f"📋 *Service Ticket Details Confirm Karein:*\n\n"
-                f"• *Vehicle:* {current_v}\n"
-                f"• *Location:* {session.get('selected_city')}\n"
-                f"• *Date:* {session.get('selected_date')}\n"
-                f"• *Slot:* {session.get('selected_slot')}\n"
-                f"• *Driver Contact:* {session.get('driver_phone')}"
-            )
-            payload = build_quick_reply(
-                to_phone=phone,
-                body_text=summary,
-                buttons=[
-                    ("TICKET_CONFIRM", "Confirm Ticket ✅"),
-                    ("MENU_MAIN",      "Cancel Karein ❌"),
-                ],
-            )
-            send_whatsapp_message(payload)
-
+            sess["driver_phone"] = digits[-10:]
+            sess["step"]         = None
+            _show_ticket_summary(phone, sess)
         elif _is_redirect_intent(user_text):
-            # Pure refusal — ask for alternate contact
-            # _is_redirect_intent already blocks vehicle-number messages
             _handle_redirect(phone)
-
         else:
-            send_text(
-                phone,
-                "❌ Kripya 10 digits ka sahi mobile number type karein (e.g. 9876543210).\n"
-                "_Agar driver ka number nahi pata, 'Don't know' ya 'Kisi aur ko bhejo' reply karein._",
+            send_text(phone,
+                "❌ Kripya 10 digits ka sahi mobile number type karein.\n"
+                "_Agar pata nahi toh 'Don't know' reply karein._"
             )
+        sessions.save(phone, sess)
         return
 
-    # ----------------------------------------------------------------
-    # I. MENU_MAIN re-entry
-    # ----------------------------------------------------------------
+    # ── G. MENU_MAIN ──────────────────────────────────────────────────────────
     if action_id == "MENU_MAIN":
-        show_main_status_menu(phone, session.get("vehicle", "DL01XY9999"))
+        show_main_status_menu(phone, sess.get("vehicle", "DL01XY9999"))
         return
 
-    # ----------------------------------------------------------------
-    # J. Non-service status flows (Workshop, Battery, Accident, Parked)
-    # ----------------------------------------------------------------
+    # ── H. NON-SERVICE STATUS (Workshop / Battery / Accident / Parked) ────────
     elif action_id in ["STATUS_WORKSHOP", "STATUS_BATTERY", "STATUS_ACCIDENT", "STATUS_PARKED"]:
         status_map = {
             "STATUS_WORKSHOP": "Workshop",
@@ -866,108 +848,72 @@ def route_flowchart(
             "STATUS_ACCIDENT": "Accident",
             "STATUS_PARKED":   "Long Time Parked",
         }
-        session["current_status"] = status_map[action_id]
-
-        prompt_text = {
-            "Workshop":        "Gaadi workshop se kab tak wapas aayegi / GPS kab tak start hone ki ummeed hai?",
-            "Battery Removed": "Battery wapas lagne ke baad GPS kab tak start hone ki ummeed hai?",
-            "Accident":        "Repairing poori hone ke baad GPS kab tak start hone ki ummeed hai?",
-            "Long Time Parked":"Gaadi ka movement / GPS kab tak start hone ki ummeed hai?",
-        }[session["current_status"]]
-
-        payload = build_quick_reply(
-            phone,
-            prompt_text,
-            [
-                ("EXP_TOMORROW", "Kal / Tomorrow"),
-                ("EXP_2DAYS",    "2 Din Baad"),
-                ("EXP_1WEEK",    "1 Hafte Me"),
-            ],
-        )
-        send_whatsapp_message(payload)
+        sess["current_status"] = status_map[action_id]
+        sessions.save(phone, sess)
+        prompt = {
+            "Workshop":        "Gaadi workshop se kab tak wapas aayegi?",
+            "Battery Removed": "Battery wapas lagne ke baad GPS kab tak start hoga?",
+            "Accident":        "Repairing poori hone ke baad GPS kab tak start hoga?",
+            "Long Time Parked":"Gaadi ka movement kab tak hoga?",
+        }[sess["current_status"]]
+        send_whatsapp_message(build_quick_reply(phone, prompt, [
+            ("EXP_TOMORROW", "Kal / Tomorrow"),
+            ("EXP_2DAYS",    "2 Din Baad"),
+            ("EXP_1WEEK",    "1 Hafte Me"),
+        ]))
 
     elif action_id and action_id.startswith("EXP_"):
-        expected_date = action_id.replace("EXP_", "").title()
-        status_name   = session.get("current_status", "Updated")
-        current_v     = session.get("vehicle", "DL01XY9999")
-        terminal_msg  = (
-            f"✅ *{status_name} Status Save Ho Gaya*\n\n"
-            f"• *Vehicle:* {current_v}\n"
-            f"• *Status:* {status_name}\n"
-            f"• *Expected GPS Date:* {expected_date}\n\n"
-            f"Hum {expected_date} ko GPS signal dobara recheck karenge. "
-            "Service ticket ki zarurat nahi hai. Thank you!"
+        expected   = action_id.replace("EXP_", "").title()
+        status     = sess.get("current_status", "Updated")
+        current_v  = sess.get("vehicle", "DL01XY9999")
+        send_text(phone,
+            f"✅ *{status} Status Save Ho Gaya*\n\n"
+            f"• *Vehicle:* {current_v}\n• *Status:* {status}\n"
+            f"• *Expected GPS Date:* {expected}\n\n"
+            f"Hum {expected} ko GPS signal recheck karenge. Thank you!"
         )
-        send_text(phone, terminal_msg)
-        del user_sessions[phone]
+        log_to_csv(phone[-10:], current_v, status=status, date=expected)
+        sess["step"] = None
+        sessions.save(phone, sess)
 
-    # ----------------------------------------------------------------
-    # K. Service ticket flows (Running / Standing)
-    # ----------------------------------------------------------------
+    # ── I. SERVICE TICKET FLOW ────────────────────────────────────────────────
     elif action_id in ["STATUS_RUNNING", "STATUS_STANDING"]:
-        trigger_direct_service_flow(phone, session.get("vehicle", "DL01XY9999"))
+        trigger_direct_service_flow(phone, sess.get("vehicle", "DL01XY9999"))
 
     elif action_id == "AVAIL_NO":
-        payload = build_quick_reply(
-            to_phone=phone,
-            body_text="Gaadi kab tak available ho jayegi? Select karein:",
-            buttons=[
-                ("HOLD_TOMORROW", "Kal / Tomorrow"),
-                ("HOLD_2DAYS",    "2 Din Baad"),
-                ("HOLD_LATER",    "Baad Me"),
-            ],
-        )
-        send_whatsapp_message(payload)
+        send_whatsapp_message(build_quick_reply(phone, "Gaadi kab tak available hogi?", [
+            ("HOLD_TOMORROW", "Kal / Tomorrow"),
+            ("HOLD_2DAYS",    "2 Din Baad"),
+            ("HOLD_LATER",    "Baad Me"),
+        ]))
 
     elif action_id == "HOLD_LATER":
-        send_text(
-            phone,
-            "⏳ *Request Hold Par Hai*\n\nAapki selected date par hum booking ke liye dobara remind karenge.",
-        )
-        del user_sessions[phone]
+        send_text(phone, "⏳ *Request Hold Par Hai*\n\nHum dobara remind karenge.")
+        sess["step"] = None
+        sessions.save(phone, sess)
 
     elif action_id in ["HOLD_2DAYS", "HOLD_TOMORROW"]:
-        days = 2 if action_id == "HOLD_2DAYS" else 1
-        label = "(2 Din Baad)" if days == 2 else "(Kal)"
-        date_str = (datetime.now() + timedelta(days=days)).strftime("%d %b %Y")
-        session["selected_date"] = f"{date_str} {label}"
-        city_rows = [{"id": f"CITY_{i}", "title": c} for i, c in enumerate(APPROVED_CITIES)]
-        payload = build_list_menu(
-            to_phone=phone,
-            body_text=f"Visit Date: *{session['selected_date']}*\n\nKripya apni service city select karein:",
-            button_text="Select City",
-            sections=[{"title": "Search Approved Cities", "rows": city_rows[:10]}],
-        )
-        send_whatsapp_message(payload)
+        days      = 2 if action_id == "HOLD_2DAYS" else 1
+        label     = "(2 Din Baad)" if days == 2 else "(Kal)"
+        date_str  = (datetime.now() + timedelta(days=days)).strftime("%d %b %Y")
+        sess["selected_date"] = f"{date_str} {label}"
+        sessions.save(phone, sess)
+        _send_city_picker(phone, sess["selected_date"])
 
     elif action_id == "AVAIL_YES":
-        city_rows = [{"id": f"CITY_{i}", "title": c} for i, c in enumerate(APPROVED_CITIES)]
-        payload = build_list_menu(
-            to_phone=phone,
-            body_text="Kripya apni service city select karein:",
-            button_text="Select City",
-            sections=[{"title": "Search Approved Cities", "rows": city_rows[:10]}],
-        )
-        send_whatsapp_message(payload)
+        _send_city_picker(phone, sess.get("selected_date", ""))
 
     elif action_id and action_id.startswith("CITY_"):
-        city_index            = int(action_id.split("_")[1])
-        session["selected_city"] = APPROVED_CITIES[city_index]
-
-        # Feature 2: city is now confirmed valid (it came from our approved list)
-        if session.get("selected_date"):
-            send_dynamic_time_slots(phone, session["selected_date"])
+        city_index = int(action_id.split("_")[1])
+        sess["selected_city"] = APPROVED_CITIES[city_index]
+        sessions.save(phone, sess)
+        if sess.get("selected_date"):
+            send_dynamic_time_slots(phone, sess["selected_date"])
         else:
-            payload = build_quick_reply(
-                to_phone=phone,
-                body_text=f"Selected City: *{session['selected_city']}*\n\nTechnician visit ke liye preferred date chunein:",
-                buttons=[
-                    ("DATE_TODAY",    "Aaj / Today"),
-                    ("DATE_TOMORROW", "Kal / Tomorrow"),
-                    ("DATE_NEXT",     "2 Din Baad"),
-                ],
-            )
-            send_whatsapp_message(payload)
+            send_whatsapp_message(build_quick_reply(phone,
+                f"City: *{sess['selected_city']}*\n\nPreferred date chunein:",
+                [("DATE_TODAY", "Aaj / Today"), ("DATE_TOMORROW", "Kal / Tomorrow"), ("DATE_NEXT", "2 Din Baad")]
+            ))
 
     elif action_id in ["DATE_TODAY", "DATE_TOMORROW", "DATE_NEXT"]:
         date_map = {
@@ -975,43 +921,80 @@ def route_flowchart(
             "DATE_TOMORROW": "Kal / Tomorrow",
             "DATE_NEXT":     (datetime.now() + timedelta(days=2)).strftime("%d %b %Y"),
         }
-        session["selected_date"] = date_map[action_id]
-        send_dynamic_time_slots(phone, session["selected_date"])
+        sess["selected_date"] = date_map[action_id]
+        sessions.save(phone, sess)
+        send_dynamic_time_slots(phone, sess["selected_date"])
 
     elif action_id and action_id.startswith("SLOT_"):
         slot_obj = next((s for s in ALL_TIME_SLOTS if s["id"] == action_id), None)
-        session["selected_slot"] = slot_obj["title"] if slot_obj else action_id.replace("SLOT_", "")
-        session["step"] = "AWAITING_DRIVER_PHONE"
-        send_text(
-            phone,
+        sess["selected_slot"] = slot_obj["title"] if slot_obj else action_id.replace("SLOT_", "")
+        sess["step"]          = "AWAITING_DRIVER_PHONE"
+        sessions.save(phone, sess)
+        send_text(phone,
             "📱 *Driver / Contact Person Phone Number*\n\n"
-            "Technician visit ke time kis number par call karna hai?\n"
-            "Kripya driver ka 10-digit mobile number type karein:\n\n"
-            "_Agar driver ka number nahi pata, toh 'No' ya 'Don't know' reply karein._",
+            "Technician visit ke time driver ka 10-digit number bhejein:\n\n"
+            "_Agar pata nahi toh 'Don't know' reply karein._"
         )
 
     elif action_id == "TICKET_CONFIRM":
-        current_v  = session.get("vehicle", "DL01XY9999")
-        ticket_msg = (
-            f"🎉 *Service Ticket Book Ho Gaya Hai!*\n\n"
-            f"• *Ticket ID:* #GPS-89421\n"
+        current_v = sess.get("vehicle", "DL01XY9999")
+        send_text(phone,
+            f"🎉 *Service Ticket Book Ho Gaya!*\n\n"
+            f"• *Ticket ID:* #GPS-{datetime.now().strftime('%H%M%S')}\n"
             f"• *Vehicle:* {current_v}\n"
-            f"• *City:* {session.get('selected_city')}\n"
-            f"• *Date:* {session.get('selected_date', 'Kal')}\n"
-            f"• *Slot:* {session.get('selected_slot')}\n"
-            f"• *Driver Phone:* {session.get('driver_phone', 'N/A')}\n\n"
-            "Humara technician aane se pehle driver ko issi number par call kar lega."
+            f"• *City:* {sess.get('selected_city')}\n"
+            f"• *Date:* {sess.get('selected_date', 'Kal')}\n"
+            f"• *Slot:* {sess.get('selected_slot')}\n"
+            f"• *Driver Phone:* {sess.get('driver_phone', 'N/A')}\n\n"
+            "Hamara technician aane se pehle driver ko call karega. 🙏"
         )
-        send_text(phone, ticket_msg)
         log_to_csv(
-            customer_mobile=phone[-10:],
-            vehicle_number=current_v,
-            driver_name="N/A",
-            driver_number=session.get("driver_phone", "N/A"),
-            gps_last_time="N/A",
+            phone[-10:], current_v,
+            driver_number=sess.get("driver_phone", "N/A"),
             status="Service Ticket Confirmed",
+            city=sess.get("selected_city", "N/A"),
+            date=sess.get("selected_date", "N/A"),
+            slot=sess.get("selected_slot", "N/A"),
         )
-        del user_sessions[phone]
+        # Clear ticket booking state but keep session alive
+        for k in ["selected_city", "selected_date", "selected_slot", "driver_phone", "step"]:
+            sess.pop(k, None)
+        sessions.save(phone, sess)
+
+
+# =============================================================================
+# HELPER — city picker list
+# =============================================================================
+
+def _send_city_picker(phone: str, date_label: str = ""):
+    city_rows = [{"id": f"CITY_{i}", "title": c} for i, c in enumerate(APPROVED_CITIES)]
+    prefix    = f"Visit Date: *{date_label}*\n\n" if date_label else ""
+    send_whatsapp_message(build_list_menu(
+        to_phone=phone,
+        body_text=f"{prefix}Kripya apni service city select karein:",
+        button_text="Select City",
+        sections=[{"title": "Approved Service Cities", "rows": city_rows[:10]}],
+    ))
+
+
+# =============================================================================
+# HELPER — show ticket confirmation summary
+# =============================================================================
+
+def _show_ticket_summary(phone: str, sess: dict):
+    current_v = sess.get("vehicle", "DL01XY9999")
+    summary = (
+        f"📋 *Service Ticket Details Confirm Karein:*\n\n"
+        f"• *Vehicle:* {current_v}\n"
+        f"• *Location:* {sess.get('selected_city')}\n"
+        f"• *Date:* {sess.get('selected_date')}\n"
+        f"• *Slot:* {sess.get('selected_slot')}\n"
+        f"• *Driver Contact:* {sess.get('driver_phone', 'N/A')}"
+    )
+    send_whatsapp_message(build_quick_reply(phone, summary, [
+        ("TICKET_CONFIRM", "Confirm Ticket ✅"),
+        ("MENU_MAIN",      "Cancel Karein ❌"),
+    ]))
 
 
 if __name__ == "__main__":
