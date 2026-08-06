@@ -866,9 +866,15 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
             if four_digits:
                 vehicle_index = sess.get("vehicle_index", {})
                 from vehicle_api import find_vehicle_in_list
-                matched = find_vehicle_in_list(list(vehicle_index.values()), four_digits[0])
-                if matched:
-                    found_vehicles = [matched["vehicle_number"]]
+                found_vehicles = []
+                seen = set()
+                for code in four_digits:
+                    matched = find_vehicle_in_list(list(vehicle_index.values()), code)
+                    if matched:
+                        vehicle_number = matched["vehicle_number"]
+                        if vehicle_number not in seen:
+                            seen.add(vehicle_number)
+                            found_vehicles.append(vehicle_number)
 
         if any(kw in user_text.lower() for kw in [
             "service info", "service history", "service raised", "vehicle info",
