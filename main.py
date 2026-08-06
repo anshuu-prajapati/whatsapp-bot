@@ -35,6 +35,7 @@ from vehicle_api import (
     build_driver_escalation_text,
     chunk_vehicles,
     log_to_csv,
+    read_service_log,
 )
 
 load_dotenv()
@@ -50,7 +51,7 @@ init_db()
 sessions = SessionStore()
 
 APPROVED_CITIES = [
-    "Delhi NCR", "Jaipur", "Mumbai", "Ahmedabad", "Kolkata",
+    "Delhi", "Delhi NCR", "Chennai", "Jaipur", "Mumbai", "Ahmedabad", "Kolkata",
     "Sonipat", "Pune", "Bhopal", "Indore", "Hyderabad", "Bangalore", "Ambala",
     "Nagpur", "Udaipur", "Guwahati",
 ]
@@ -188,6 +189,13 @@ def _ensure_user_validated(phone: str) -> bool:
 
     # Already validated this session
     if sess.get("api_token") and sess.get("api_userid"):
+        if not sess.get("vehicle_index"):
+            # Ensure cached vehicle list exists for 4-digit plate matching
+            token  = sess["api_token"]
+            userid = sess["api_userid"]
+            all_vehicles  = fetch_all_non_working(token, userid)
+            sess["vehicle_index"] = {v["vehicle_number"]: v for v in all_vehicles}
+            sessions.save(phone, sess)
         return True
 
     customer_mobile = phone[-10:]
@@ -198,9 +206,8 @@ def _ensure_user_validated(phone: str) -> bool:
 
     token  = user_info["token"]
     userid = user_info["userid"]
-    # Route outbound WA to gtrac_caller_number if available, else original phone
-    caller = user_info.get("gtrac_caller_number", "")
-    wa_out = ("91" + caller.lstrip("0")) if (caller and caller not in ("", "NA")) else phone
+    # Always keep the original sender as the outbound recipient for user-facing responses
+    wa_out = phone
 
     # Fetch and cache full vehicle list
     all_vehicles  = fetch_all_non_working(token, userid)
@@ -208,7 +215,7 @@ def _ensure_user_validated(phone: str) -> bool:
 
     sess["api_token"]     = token
     sess["api_userid"]    = userid
-    sess["wa_out"]        = wa_out          # number to receive outbound WA alerts
+    sess["wa_out"]        = wa_out
     sess["vehicle_index"] = vehicle_index   # full dict of all NOT WORKING vehicles
     sessions.save(phone, sess)
     return True
@@ -265,18 +272,6 @@ def _handle_single_vehicle_lookup(phone: str, veh_reg: str):
     hrs     = vehicle.get("not_working_hrs", 0)
     gpstime = vehicle.get("gpstime", "N/A")
 
-    if hrs >= GPS_ALERT_MAX_HRS:
-        send_text(phone,
-            f"📋 *{veh_reg}* — GPS Status\n\n"
-            f"• *GPS Not Working Since:* {hrs} hrs\n"
-            f"• *Last GPS Time:* {gpstime}\n"
-            f"• *Ticket Status:* {ticket or 'N/A'}\n\n"
-            "⚠️ Is gaadi ka GPS kaafi time se band hai. "
-            "Humari team already review kar rahi hai. "
-            "Kisi update ke liye hum aapse sampark karenge. 🙏"
-        )
-        return
-
     if ticket_is_active(ticket):
         send_text(phone,
             f"📋 *{veh_reg}* — Ticket Status\n\n"
@@ -297,6 +292,18 @@ def _handle_single_vehicle_lookup(phone: str, veh_reg: str):
             "Is gaadi ke liye naya service ticket raise karte hain."
         )
         trigger_direct_service_flow(phone, veh_reg)
+        return
+
+    if hrs >= GPS_ALERT_MAX_HRS:
+        send_text(phone,
+            f"📋 *{veh_reg}* — GPS Status\n\n"
+            f"• *GPS Not Working Since:* {hrs} hrs\n"
+            f"• *Last GPS Time:* {gpstime}\n"
+            f"• *Ticket Status:* {ticket or 'N/A'}\n\n"
+            "⚠️ Is gaadi ka GPS kaafi time se band hai. "
+            "Humari team already review kar rahi hai. "
+            "Kisi update ke liye hum aapse sampark karenge. 🙏"
+        )
         return
 
     send_text(phone,
@@ -472,13 +479,23 @@ def _handle_bulk_followup(phone: str, user_text: str):
     llm_map   = {}
     if extracted:
         for item in extracted.vehicles:
-            llm_map[item.vehicle_no.upper().replace(" ", "")] = item
+            key = item.vehicle_no.upper().replace(" ", "")
+            llm_map[key] = item
 
     resolved = []
     still_missing = {}
 
     for plate, info in pending.items():
-        llm_item = llm_map.get(plate.upper().replace(" ", ""))
+        normalized_plate = plate.upper().replace(" ", "")
+        llm_item = llm_map.get(normalized_plate)
+        if not llm_item and extracted:
+            # Fallback: match by last 4 digits if the LLM returned a short vehicle reference
+            last4 = normalized_plate[-4:]
+            for item in extracted.vehicles:
+                if item.vehicle_no and item.vehicle_no.upper().replace(" ", "").endswith(last4):
+                    llm_item = item
+                    break
+
         if not llm_item:
             still_missing[plate] = info
             continue
@@ -522,12 +539,24 @@ def _handle_bulk_followup(phone: str, user_text: str):
 # REDIRECT / ALTERNATE CONTACT
 # =============================================================================
 
+def _extract_phone_number(text: str) -> Optional[str]:
+    digits = re.sub(r"\D", "", text)
+    if len(digits) >= 10:
+        return digits[-10:]
+    return None
+
+
 def _is_redirect_intent(text: str) -> bool:
-    clean = text.upper().replace(" ", "")
-    if re.search(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", clean):
+    clean = text.lower().strip()
+    if re.search(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}", text.upper().replace(" ", "")):
         return False
-    lower = text.lower().strip()
-    return any(kw in lower for kw in REDIRECT_KEYWORDS)
+    if re.search(r"\b\d{10}\b", text):
+        return any(kw in clean for kw in [
+            "iss number", "iss number par", "number par", "baat karo", "call karo",
+            "contact karo", "contact number", "kisi aur", "forward", "share another number",
+            "doosra number", "dusra number", "doosra contact"
+        ])
+    return any(kw in clean for kw in REDIRECT_KEYWORDS)
 
 
 def _handle_redirect(phone: str):
@@ -646,8 +675,7 @@ def _run_outbound_alert(phone: str):
 
     token  = user_info["token"]
     userid = user_info["userid"]
-    caller = user_info.get("gtrac_caller_number", "")
-    wa_out = ("91" + caller.lstrip("0")) if (caller and caller not in ("", "NA")) else phone
+    wa_out = phone
 
     # Cache in session
     sess = sessions[phone]
@@ -787,6 +815,13 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
                 if matched:
                     found_vehicles = [matched["vehicle_number"]]
 
+        if any(kw in user_text.lower() for kw in [
+            "service info", "service history", "service raised", "vehicle info",
+            "all vehicle info", "share my", "saved service"
+        ]):
+            _send_service_history(phone)
+            return
+
         if len(found_vehicles) > 1:
             _handle_bulk_vehicle_lookup(phone, found_vehicles, user_text)
             return
@@ -801,7 +836,11 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
 
         # Step 3: Redirect intent
         if _is_redirect_intent(user_text):
-            _handle_redirect(phone)
+            alt_digits = _extract_phone_number(user_text)
+            if alt_digits:
+                _forward_to_alternate(phone, alt_digits)
+            else:
+                _handle_redirect(phone)
             return
 
         # Step 4: Service keywords
@@ -810,11 +849,31 @@ def route_flowchart(phone: str, action_id: Optional[str] = None, user_text: Opti
             trigger_direct_service_flow(phone, v)
             return
 
-        # Step 5: Fallback greeting / unknown
+        # Step 5: Human-like fallback using current session context
+        if sess.get("step") == "AWAITING_DRIVER_PHONE":
+            send_text(phone,
+                "Mujhe lagta hai aap driver ka phone number bhejna chahte hain.\n"
+                "Kripya 10-digit number bhejein, ya 'Don't know' type karein."
+            )
+            return
+
+        if sess.get("bulk_pending"):
+            send_text(phone,
+                "Main abhi bulk vehicle follow-up process kar raha hoon.\n"
+                "Kripya un gaadiyon ke missing details bhejein jin par abhi tak kaam chal raha hai."
+            )
+            return
+
+        if sess.get("vehicle"):
+            send_text(phone,
+                "Agar aap isi vehicle ke baare mein baat kar rahe hain, toh uska current status bata sakte hain,\n"
+                "ya agar kisi doosre number par baat karni hai toh woh number bhejein."
+            )
+            return
+
         send_text(phone,
-            "👋 Namaste! GPS Support Bot mein aapka swagat hai.\n\n"
-            "Aap apna *vehicle number* bhejein ya *START* type karein "
-            "apni gaadiyon ka GPS status check karne ke liye."
+            "Main aapki GPS support assistant hoon.\n"
+            "Aap apna vehicle number bhejein ya mujhe bataayein agar aap kisi aur number par baat karna chahte hain."
         )
         return
 
@@ -975,6 +1034,30 @@ def _send_city_picker(phone: str, date_label: str = ""):
         button_text="Select City",
         sections=[{"title": "Approved Service Cities", "rows": city_rows[:10]}],
     ))
+
+
+def _send_service_history(phone: str):
+    customer_mobile = phone[-10:]
+    entries = read_service_log(customer_mobile)
+    if not entries:
+        send_text(phone,
+            "📋 *Service Info Not Found*\n\n"
+            "Aapke account ke liye abhi koi saved service ticket info available nahi hai."
+        )
+        return
+
+    lines = [
+        "📋 *Saved Service Vehicle Info*\n"
+    ]
+    for entry in entries[-10:]:
+        lines.append(
+            f"• *{entry.get('vehicle_number','N/A')}* | {entry.get('status','N/A')}"
+            f" | {entry.get('city','N/A')} | {entry.get('date','N/A')} | {entry.get('slot','N/A')}"
+        )
+    if len(entries) > 10:
+        lines.insert(1, f"_Showing latest 10 of {len(entries)} entries_\n")
+
+    send_text(phone, "\n".join(lines))
 
 
 # =============================================================================

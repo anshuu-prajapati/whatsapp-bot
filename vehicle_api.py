@@ -216,34 +216,21 @@ def find_vehicle_in_list(vehicles: list[dict], veh_reg: str) -> Optional[dict]:
 
 def build_outbound_alert(vehicles: list[dict]) -> list[str]:
     """
-    Splits vehicles into chunks of 10 and returns a list of WhatsApp messages.
-    Format matches the spec exactly.
+    Returns a single WhatsApp message containing all vehicle alerts.
     """
-    def chunk(lst, n):
-        for i in range(0, len(lst), n):
-            yield lst[i:i + n]
-
-    messages = []
-    chunks   = list(chunk(vehicles, 10))
-    total    = len(chunks)
-
-    for idx, group in enumerate(chunks, 1):
-        suffix = f" ({idx}/{total})" if total > 1 else ""
-        lines  = [
-            f"⚠️ *GPS Signal Warning*{suffix}\n",
-            "Namaste,\n",
-            "Niche di gayi gaadiyon se GPS data receive nahi ho raha hai:\n",
-        ]
-        for v in group:
-            lines.append(f"• *{v['vehicle_number']}*")
-        lines.append(
-            "\nKripya in gaadiyon ka current status batayein "
-            "(jaise: workshop, service location, ya expected service date).\n"
-            "\nDhanyavaad! 🙏"
-        )
-        messages.append("\n".join(lines))
-
-    return messages
+    lines = [
+        "⚠️ *GPS Signal Warning*\n",
+        "Namaste,\n",
+        "Niche di gayi gaadiyon se GPS data receive nahi ho raha hai:\n",
+    ]
+    for v in vehicles:
+        lines.append(f"• *{v['vehicle_number']}*")
+    lines.append(
+        "\nKripya in gaadiyon ka current status batayein "
+        "(jaise: workshop, service location, ya expected service date).\n"
+        "\nDhanyavaad! 🙏"
+    )
+    return ["\n".join(lines)]
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +285,19 @@ def log_to_csv(
     with CSV_PATH.open("a", newline="", encoding="utf-8") as f:
         csv.DictWriter(f, fieldnames=CSV_HEADERS).writerow(row)
     print(f"[CSV] {row}")
+
+
+def read_service_log(customer_mobile: str) -> list[dict]:
+    _ensure_csv()
+    entries = []
+    if not CSV_PATH.exists():
+        return entries
+    with CSV_PATH.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if row.get("customer_mobile") == customer_mobile:
+                entries.append(row)
+    return entries
 
 
 # ---------------------------------------------------------------------------

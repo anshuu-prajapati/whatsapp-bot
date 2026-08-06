@@ -37,7 +37,7 @@ llm = ChatOpenAI(
 )
 
 APPROVED_CITIES = [
-    "delhi ncr", "jaipur", "mumbai", "ahmedabad", "kolkata",
+    "delhi", "delhi ncr", "chennai", "jaipur", "mumbai", "ahmedabad", "kolkata",
     "sonipat", "pune", "bhopal", "indore", "hyderabad",
     "bangalore", "ambala", "nagpur", "udaipur", "guwahati",
 ]
